@@ -1,0 +1,118 @@
+Screen {
+    background: #0b1020;
+    color: #e6e9ef;
+}
+
+Header {
+    background: #111827;
+    color: #c4a7e7;
+}
+
+Footer {
+    background: #111827;
+    color: #a5adce;
+}
+
+#app-layout {
+    height: 1fr;
+}
+
+#sidebar {
+    width: 30;
+    min-width: 24;
+    padding: 1;
+    background: #111827;
+    border-right: solid #313a55;
+}
+
+#history-heading {
+    height: 2;
+    color: #8bd5ca;
+    text-style: bold;
+}
+
+#history-list {
+    height: 1fr;
+    border: none;
+    background: #111827;
+}
+
+#chat-area {
+    width: 1fr;
+    padding: 1 2;
+}
+
+#status-line {
+    height: 2;
+    color: #a5adce;
+    padding: 0 1;
+}
+
+#transcript {
+    height: 1fr;
+    border: round #313a55;
+    background: #111827;
+    padding: 1 2;
+    scrollbar-color: #6e738d;
+}
+
+#approval-panel {
+    height: auto;
+    max-height: 15;
+    margin-top: 1;
+    padding: 1 2;
+    border: heavy #f5a97f;
+    background: #25213b;
+}
+
+#approval-heading {
+    color: #f5a97f;
+    text-style: bold;
+}
+
+#approval-details {
+    height: auto;
+    max-height: 8;
+    overflow-y: auto;
+    color: #cad3f5;
+}
+
+#approval-actions {
+    height: 3;
+    align-horizontal: right;
+}
+
+#composer {
+    height: 5;
+    margin-top: 1;
+}
+
+#message-input {
+    width: 1fr;
+    height: 3;
+    border: round #8bd5ca;
+    background: #111827;
+}
+
+#send {
+    width: 14;
+    margin-left: 1;
+}
+
+#toolbar {
+    height: 3;
+    align-vertical: middle;
+}
+
+#history,
+#new-chat {
+    min-width: 14;
+    margin-right: 1;
+}
+
+#hint {
+    width: 1fr;
+    height: 3;
+    content-align: right middle;
+    color: #8087a2;
+}
