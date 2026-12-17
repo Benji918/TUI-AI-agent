@@ -1,0 +1,119 @@
+import asyncio
+
+import pytest
+from langchain.agents import create_agent
+from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.tools import tool
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.types import Command
+
+from tui_ai_agent.agent import _approval_guard, is_write_tool, load_mcp_tools
+
+
+def test_write_tools_are_identified_by_action_token() -> None:
+    assert is_write_tool("google_calendar_create_event")
+    assert is_write_tool("googleCalendarCreateEvent")
+    assert is_write_tool("google_tasks_mark_complete")
+    assert is_write_tool("tasks_update")
+    assert is_write_tool("calendar_action")
+
+
+def test_read_tools_do_not_require_write_approval() -> None:
+    assert not is_write_tool("google_calendar_list_events")
+    assert not is_write_tool("google_tasks_get_task")
+    assert not is_write_tool("tavily_web_search")
+
+
+def test_tavily_search_tool_is_read_only(monkeypatch) -> None:
+    from langchain_tavily import TavilySearch
+
+    monkeypatch.setenv("TAVILY_API_KEY", "local-test-key")
+    search = TavilySearch(
+        name="tavily_web_search",
+        max_results=5,
+        search_depth="basic",
+        include_answer="basic",
+    )
+
+    assert search.name == "tavily_web_search"
+    assert not is_write_tool(search.name)
+
+
+def test_mcp_tool_loading_keeps_available_servers_when_one_fails() -> None:
+    class PartialMCPClient:
+        async def get_tools(self, *, server_name: str):
+            if server_name == "google_tasks":
+                raise ExceptionGroup(
+                    "server startup",
+                    [RuntimeError("Connection closed"), ValueError("No cached token")],
+                )
+            return []
+
+    tools, failures = asyncio.run(
+        load_mcp_tools(PartialMCPClient(), ["google_calendar", "google_tasks"])
+    )
+
+    assert tools == []
+    assert "google_tasks" in failures
+    assert "No cached token" in failures["google_tasks"]
+    assert "README.md" in failures["google_tasks"]
+
+
+class ToolCallingFake(FakeMessagesListChatModel):
+    def bind_tools(self, tools, **kwargs):
+        return self
+
+
+@pytest.mark.parametrize("approved", [True, False])
+def test_write_tool_pauses_and_persists_until_approval(tmp_path, approved: bool) -> None:
+    async def run() -> None:
+        effects: list[str] = []
+
+        @tool
+        def create_event(title: str) -> str:
+            """Create a calendar event."""
+            effects.append(title)
+            return f"Created {title}"
+
+        model = ToolCallingFake(
+            responses=[
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "create_event",
+                            "args": {"title": "Design review"},
+                            "id": "call-create-event",
+                            "type": "tool_call",
+                        }
+                    ],
+                ),
+                AIMessage(content="Action handled."),
+            ]
+        )
+        database = tmp_path / "checkpoints.sqlite3"
+        config = {"configurable": {"thread_id": "approval-test"}}
+
+        async with AsyncSqliteSaver.from_conn_string(str(database)) as checkpointer:
+            agent = create_agent(model, [_approval_guard(create_event)], checkpointer=checkpointer)
+            pending = await agent.ainvoke(
+                {"messages": [HumanMessage(content="Create an event")]},
+                config,
+            )
+            assert pending.get("__interrupt__")
+            assert effects == []
+
+        async with AsyncSqliteSaver.from_conn_string(str(database)) as checkpointer:
+            agent = create_agent(model, [_approval_guard(create_event)], checkpointer=checkpointer)
+            snapshot = await agent.aget_state(config)
+            assert snapshot.tasks[0].interrupts
+            result = await agent.ainvoke(
+                Command(resume={"approved": approved}),
+                config,
+            )
+
+        assert effects == (["Design review"] if approved else [])
+        assert result["messages"][-1].content == "Action handled."
+
+    asyncio.run(run())
