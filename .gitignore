@@ -1,0 +1,6 @@
+.env
+.venv*
+client_secret_252777608829-rst3na9lq80im0rkje6lb8dsdhou5rch.apps.googleusercontent.com.json
+.data/
+__pycache__/
+.pytest_cache/

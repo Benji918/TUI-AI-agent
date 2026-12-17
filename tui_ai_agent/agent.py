@@ -1,0 +1,161 @@
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from langchain.agents import create_agent
+from langchain_core.tools import BaseTool, StructuredTool
+from langchain_mcp_adapters.client import MultiServerMCPClient
+from langchain_openai import ChatOpenAI
+from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.types import interrupt
+
+from tui_ai_agent.config import Settings
+
+
+SYSTEM_PROMPT = """\
+You are a thoughtful personal assistant in a terminal chat.
+Use web search for current or changing public information, without asking for approval.
+Use connected Google Calendar and Google Tasks MCP tools when they are relevant.
+When the user mentions plans, deadlines, meetings, or follow-ups, suggest a calendar
+event or task when useful, and ask concise follow-up questions if required details
+are missing. Use read-only tools to answer questions about existing events or tasks.
+Every Google Calendar or Google Tasks write requires a human approval gate. Do not
+claim a change happened until the tool confirms it after approval. If the required
+MCP tools are not connected, explain that clearly and offer to help draft the details.
+Be concise, friendly, and explicit about dates and time zones.
+"""
+
+_WRITE_ACTIONS = {
+    "add",
+    "append",
+    "complete",
+    "create",
+    "delete",
+    "edit",
+    "insert",
+    "mark",
+    "move",
+    "remove",
+    "set",
+    "update",
+    "write",
+}
+_READ_ACTIONS = {
+    "available",
+    "browse",
+    "check",
+    "count",
+    "describe",
+    "exists",
+    "fetch",
+    "find",
+    "freebusy",
+    "get",
+    "history",
+    "list",
+    "lookup",
+    "query",
+    "read",
+    "retrieve",
+    "search",
+    "show",
+    "view",
+}
+
+
+def is_write_tool(tool_name: str) -> bool:
+    normalized_name = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", tool_name)
+    actions = set(re.findall(r"[a-z0-9]+", normalized_name.lower()))
+    if _WRITE_ACTIONS.intersection(actions):
+        return True
+    return not bool(_READ_ACTIONS.intersection(actions))
+
+
+def _approval_guard(tool: BaseTool) -> StructuredTool:
+    async def call_after_approval(**arguments: Any) -> Any:
+        decision = interrupt(
+            {
+                "kind": "tool_approval",
+                "tool_name": tool.name,
+                "description": tool.description,
+                "arguments": arguments,
+            }
+        )
+        if not isinstance(decision, dict) or decision.get("approved") is not True:
+            return f"The user rejected the requested action for {tool.name}."
+        return await tool.ainvoke(arguments)
+
+    return StructuredTool.from_function(
+        coroutine=call_after_approval,
+        name=tool.name,
+        description=f"{tool.description}\nRequires explicit human approval before execution.",
+        args_schema=tool.args_schema,
+    )
+
+
+def _exception_summary(error: BaseException) -> str:
+    if isinstance(error, BaseExceptionGroup):
+        return "; ".join(_exception_summary(item) for item in error.exceptions)
+    return str(error).strip() or type(error).__name__
+
+
+async def load_mcp_tools(
+    client: MultiServerMCPClient,
+    server_names: list[str],
+) -> tuple[list[BaseTool], dict[str, str]]:
+    tools: list[BaseTool] = []
+    failures: dict[str, str] = {}
+    for server_name in server_names:
+        try:
+            tools.extend(await client.get_tools(server_name=server_name))
+        except Exception as error:
+            summary = _exception_summary(error)[:240]
+            if server_name == "google_tasks":
+                summary += " Complete the one-time Google Tasks OAuth step in README.md."
+            failures[server_name] = summary
+    return tools, failures
+
+
+async def build_agent(
+    settings: Settings,
+    checkpointer: BaseCheckpointSaver,
+) -> tuple[Any, MultiServerMCPClient, int, dict[str, str], bool]:
+    if not settings.model_api_key:
+        raise ValueError(
+            "No model API key was found. Set OPENAI_API_KEY or ALIBABA_API_KEY in .env."
+        )
+
+    model = ChatOpenAI(
+        model=settings.model_name,
+        api_key=settings.model_api_key,
+        base_url=settings.model_base_url,
+    )
+    client = MultiServerMCPClient(
+        settings.mcp_servers,
+        tool_name_prefix=True,
+    )
+    mcp_tools, mcp_failures = await load_mcp_tools(
+        client,
+        list(settings.mcp_servers),
+    )
+    tools = [_approval_guard(tool) if is_write_tool(tool.name) else tool for tool in mcp_tools]
+    if settings.tavily_api_key:
+        from langchain_tavily import TavilySearch
+
+        tools.append(
+            TavilySearch(
+                name="tavily_web_search",
+                max_results=5,
+                search_depth="basic",
+                include_answer="basic",
+            )
+        )
+    graph = create_agent(
+        model,
+        tools,
+        system_prompt=SYSTEM_PROMPT,
+        checkpointer=checkpointer,
+        name="personal-assistant",
+    )
+    return graph, client, len(mcp_tools), mcp_failures, settings.tavily_api_key is not None
