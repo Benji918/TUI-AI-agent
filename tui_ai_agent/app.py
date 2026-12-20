@@ -18,6 +18,8 @@ from textual.widgets import (
     ListView,
     RichLog,
     Static,
+    TabbedContent,
+    TabPane,
 )
 
 from tui_ai_agent.observability import LangfuseMonitor
@@ -58,6 +60,12 @@ class ChatApp(App[None]):
         self._history_ids: list[str] = []
         self._pending_approval: dict[str, Any] | None = None
         self._busy = False
+        self._status_text = ""
+        self._agent_activity: dict[str, list[str]] = {
+            "coordinator": [],
+            "calendar": [],
+            "tasks": [],
+        }
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -67,6 +75,13 @@ class ChatApp(App[None]):
                 yield ListView(id="history-list")
             with Vertical(id="chat-area"):
                 yield Static("", id="status-line")
+                with TabbedContent(id="agent-activity"):
+                    with TabPane("Coordinator", id="coordinator-tab"):
+                        yield RichLog(id="activity-coordinator", wrap=True, markup=False)
+                    with TabPane("Calendar", id="calendar-tab"):
+                        yield RichLog(id="activity-calendar", wrap=True, markup=False)
+                    with TabPane("Tasks", id="tasks-tab"):
+                        yield RichLog(id="activity-tasks", wrap=True, markup=False)
                 yield RichLog(id="transcript", wrap=True, markup=False, auto_scroll=True)
                 with Vertical(id="approval-panel"):
                     yield Label("Approval required", id="approval-heading")
@@ -99,7 +114,9 @@ class ChatApp(App[None]):
             tools += f" | {len(self.mcp_failures)} MCP server(s) unavailable"
         search = "Tavily search on" if self.web_search_enabled else "Tavily search off"
         monitoring = "Langfuse on" if self.monitor.enabled else "Langfuse off"
-        self.query_one("#status-line", Static).update(f"{tools}  |  {search}  |  {monitoring}")
+        self._status_text = f"{tools}  |  {search}  |  {monitoring}"
+        activity = "  |  Agent run active" if self._busy else ""
+        self.query_one("#status-line", Static).update(f"{self._status_text}{activity}")
 
     async def _refresh_history(self) -> None:
         history = self.query_one("#history-list", ListView)
@@ -112,6 +129,9 @@ class ChatApp(App[None]):
     async def _load_conversation(self) -> None:
         transcript = self.query_one("#transcript", RichLog)
         transcript.clear()
+        for agent, messages in self._agent_activity.items():
+            messages.clear()
+            self.query_one(f"#activity-{agent}", RichLog).clear()
         self._pending_approval = None
         self._show_approval(None)
         self._add_message("Daymark", "Hi! I can help organize plans, events, and tasks.")
@@ -167,6 +187,55 @@ class ChatApp(App[None]):
         if isinstance(content, str):
             return content
         return json.dumps(content, ensure_ascii=False, default=str)
+
+    def _record_graph_event(self, event: dict[str, Any]) -> None:
+        event_type = event.get("event", "")
+        if event_type not in {"on_tool_start", "on_tool_end", "on_tool_error"}:
+            return
+        name = str(event.get("name", "tool"))
+        metadata = event.get("metadata") or {}
+        agent = metadata.get("subagent")
+        if agent not in {"calendar", "tasks"}:
+            if name == "calendar_agent" or "google_calendar" in name:
+                agent = "calendar"
+            elif name == "tasks_agent" or "google_tasks" in name:
+                agent = "tasks"
+            else:
+                agent = "coordinator"
+
+        data = event.get("data", {})
+        if event_type == "on_tool_start":
+            detail = data.get("input")
+            suffix = f" {self._message_text(detail)[:240]}" if detail is not None else ""
+            message = f"Calling {name}{suffix}"
+        elif event_type == "on_tool_error":
+            message = f"{name} failed: {self._message_text(data.get('error', 'Unknown error'))[:400]}"
+        else:
+            output = data.get("output")
+            suffix = f": {self._message_text(output)[:400]}" if output is not None else ""
+            message = f"{name} completed{suffix}"
+
+        self._agent_activity[agent].append(message)
+        log = self.query_one(f"#activity-{agent}", RichLog)
+        log.write(Text(message, style="cyan" if event_type == "on_tool_start" else "green"))
+
+    async def _invoke_graph(self, value: Any, config: dict[str, Any]) -> dict[str, Any]:
+        if not hasattr(self.graph, "astream_events"):
+            return await self.graph.ainvoke(value, config=config)
+
+        async for event in self.graph.astream_events(value, config=config, version="v2"):
+            self._record_graph_event(event)
+
+        snapshot = await self.graph.aget_state(config)
+        result = dict(snapshot.values)
+        interruptions = [
+            {"value": pending.value}
+            for task in snapshot.tasks
+            for pending in getattr(task, "interrupts", ())
+        ]
+        if interruptions:
+            result["__interrupt__"] = interruptions
+        return result
 
     def _render_new_ai_messages(self, result: dict[str, Any], start: int) -> None:
         messages = result.get("messages", [])[start:]
@@ -241,9 +310,9 @@ class ChatApp(App[None]):
                 name="chat-turn",
                 input_data={"message": text},
             ) as trace:
-                result = await self.graph.ainvoke(
+                result = await self._invoke_graph(
                     {"messages": [HumanMessage(content=text)]},
-                    config=self._graph_config(trace.callbacks),
+                    self._graph_config(trace.callbacks),
                 )
                 self._render_new_ai_messages(result, start)
                 self._handle_result(result)
@@ -284,9 +353,9 @@ class ChatApp(App[None]):
                         "argument_keys": sorted(pending.get("arguments", {}).keys()),
                     },
                 )
-                result = await self.graph.ainvoke(
+                result = await self._invoke_graph(
                     Command(resume={"approved": approved}),
-                    config=self._graph_config(trace.callbacks),
+                    self._graph_config(trace.callbacks),
                 )
                 self._render_new_ai_messages(result, start)
                 self._handle_result(result)
@@ -307,7 +376,12 @@ class ChatApp(App[None]):
             self._pending_approval = None
             self._show_approval(None)
             return
-        pending = interruptions[0].value
+        interruption = interruptions[0]
+        pending = (
+            interruption.get("value")
+            if isinstance(interruption, dict)
+            else getattr(interruption, "value", None)
+        )
         if not isinstance(pending, dict) or pending.get("kind") != "tool_approval":
             self._add_message("Error", "The agent paused for an unsupported interruption.")
             return
@@ -337,6 +411,7 @@ class ChatApp(App[None]):
 
     def _set_busy(self, busy: bool) -> None:
         self._busy = busy
+        self._update_status()
         self.query_one("#send", Button).disabled = busy or self._pending_approval is not None
         self.query_one("#approve", Button).disabled = busy
         self.query_one("#reject", Button).disabled = busy

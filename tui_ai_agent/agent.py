@@ -4,6 +4,8 @@ import re
 from typing import Any
 
 from langchain.agents import create_agent
+from langchain.tools import ToolRuntime, tool
+from langchain_core.messages import HumanMessage
 from langchain_core.tools import BaseTool, StructuredTool
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from langchain_openai import ChatOpenAI
@@ -16,7 +18,9 @@ from tui_ai_agent.config import Settings
 SYSTEM_PROMPT = """\
 You are a thoughtful personal assistant in a terminal chat.
 Use web search for current or changing public information, without asking for approval.
-Use connected Google Calendar and Google Tasks MCP tools when they are relevant.
+Delegate calendar questions and changes to the Calendar specialist, and task questions
+and changes to the Tasks specialist. When a request needs both, call both specialists
+in parallel and combine their results.
 When the user mentions plans, deadlines, meetings, or follow-ups, suggest a calendar
 event or task when useful, and ask concise follow-up questions if required details
 are missing. Use read-only tools to answer questions about existing events or tasks.
@@ -25,6 +29,19 @@ claim a change happened until the tool confirms it after approval. If the requir
 MCP tools are not connected, explain that clearly and offer to help draft the details.
 Be concise, friendly, and explicit about dates and time zones.
 """
+
+_SPECIALISTS = {
+    "google_calendar": (
+        "calendar_agent",
+        "You are the Google Calendar specialist. Use only your calendar tools. "
+        "Report relevant event details clearly, including dates and time zones.",
+    ),
+    "google_tasks": (
+        "tasks_agent",
+        "You are the Google Tasks specialist. Use only your task tools. "
+        "Report relevant task details clearly, including due dates when available.",
+    ),
+}
 
 _WRITE_ACTIONS = {
     "add",
@@ -104,17 +121,41 @@ async def load_mcp_tools(
     client: MultiServerMCPClient,
     server_names: list[str],
 ) -> tuple[list[BaseTool], dict[str, str]]:
-    tools: list[BaseTool] = []
+    tools_by_server, failures = await _load_mcp_tools_by_server(client, server_names)
+    tools = [tool for server_tools in tools_by_server.values() for tool in server_tools]
+    return tools, failures
+
+
+async def _load_mcp_tools_by_server(
+    client: MultiServerMCPClient,
+    server_names: list[str],
+) -> tuple[dict[str, list[BaseTool]], dict[str, str]]:
+    tools_by_server: dict[str, list[BaseTool]] = {}
     failures: dict[str, str] = {}
     for server_name in server_names:
         try:
-            tools.extend(await client.get_tools(server_name=server_name))
+            tools_by_server[server_name] = await client.get_tools(server_name=server_name)
         except Exception as error:
             summary = _exception_summary(error)[:240]
             if server_name == "google_tasks":
                 summary += " Complete the one-time Google Tasks OAuth step in README.md."
             failures[server_name] = summary
-    return tools, failures
+    return tools_by_server, failures
+
+
+def _subagent_tool(name: str, description: str, agent: Any) -> BaseTool:
+    @tool(name, description=description)
+    async def invoke_subagent(query: str, runtime: ToolRuntime) -> str:
+        metadata = dict(runtime.config.get("metadata", {}))
+        metadata["subagent"] = name.removesuffix("_agent")
+        result = await agent.ainvoke(
+            {"messages": [HumanMessage(content=query)]},
+            config={**runtime.config, "metadata": metadata},
+        )
+        messages = result.get("messages", [])
+        return str(messages[-1].content) if messages else "The specialist returned no response."
+
+    return invoke_subagent
 
 
 async def build_agent(
@@ -135,11 +176,32 @@ async def build_agent(
         settings.mcp_servers,
         tool_name_prefix=True,
     )
-    mcp_tools, mcp_failures = await load_mcp_tools(
+    tools_by_server, mcp_failures = await _load_mcp_tools_by_server(
         client,
         list(settings.mcp_servers),
     )
-    tools = [_approval_guard(tool) if is_write_tool(tool.name) else tool for tool in mcp_tools]
+    mcp_tools = [tool for server_tools in tools_by_server.values() for tool in server_tools]
+    guarded_by_server = {
+        server_name: [
+            _approval_guard(tool) if is_write_tool(tool.name) else tool
+            for tool in server_tools
+        ]
+        for server_name, server_tools in tools_by_server.items()
+    }
+    tools: list[BaseTool] = []
+    for server_name, (agent_name, prompt) in _SPECIALISTS.items():
+        server_tools = guarded_by_server.pop(server_name, [])
+        if not server_tools:
+            continue
+        specialist = create_agent(model, server_tools, system_prompt=prompt, name=agent_name)
+        tools.append(
+            _subagent_tool(
+                agent_name,
+                f"Handle relevant Google {server_name.removeprefix('google_')} questions and actions.",
+                specialist,
+            )
+        )
+    tools.extend(tool for server_tools in guarded_by_server.values() for tool in server_tools)
     if settings.tavily_api_key:
         from langchain_tavily import TavilySearch
 
