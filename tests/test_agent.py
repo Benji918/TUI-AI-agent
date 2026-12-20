@@ -8,7 +8,7 @@ from langchain_core.tools import tool
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.types import Command
 
-from tui_ai_agent.agent import _approval_guard, is_write_tool, load_mcp_tools
+from tui_ai_agent.agent import _approval_guard, _subagent_tool, is_write_tool, load_mcp_tools
 
 
 def test_write_tools_are_identified_by_action_token() -> None:
@@ -58,6 +58,27 @@ def test_mcp_tool_loading_keeps_available_servers_when_one_fails() -> None:
     assert "google_tasks" in failures
     assert "No cached token" in failures["google_tasks"]
     assert "README.md" in failures["google_tasks"]
+
+
+def test_subagent_tool_passes_graph_config_and_identifies_specialist() -> None:
+    async def run() -> None:
+        class FakeAgent:
+            async def ainvoke(self, value, config):
+                assert value["messages"][0].content == "Find my next event"
+                assert config["metadata"] == {
+                    "trace_id": "trace-1",
+                    "subagent": "calendar",
+                }
+                return {"messages": [AIMessage(content="Team sync, Tuesday at 10 AM.")]}
+
+        specialist = _subagent_tool("calendar_agent", "Calendar specialist", FakeAgent())
+        result = await specialist.ainvoke(
+            {"query": "Find my next event"},
+            config={"metadata": {"trace_id": "trace-1"}},
+        )
+        assert result == "Team sync, Tuesday at 10 AM."
+
+    asyncio.run(run())
 
 
 class ToolCallingFake(FakeMessagesListChatModel):

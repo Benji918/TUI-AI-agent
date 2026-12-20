@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 from langchain_core.messages import AIMessage
 from textual.containers import Vertical
+from textual.widgets import TabbedContent
 
 from tui_ai_agent.app import ChatApp
 from tui_ai_agent.config import Settings
@@ -74,6 +75,59 @@ def test_history_and_new_chat_controls_work_in_textual(tmp_path: Path) -> None:
             await pilot.click("#new-chat")
             await pilot.pause()
             assert len(store.list_conversations()) == 2
+        store.close()
+
+    asyncio.run(run())
+
+
+def test_agent_activity_is_routed_to_selectable_tabs(tmp_path: Path) -> None:
+    async def run() -> None:
+        settings = Settings(
+            database_url=None,
+            conversation_db_path=tmp_path / "conversations.sqlite3",
+            mcp_servers={},
+            model_name="test",
+            model_api_key="not-used",
+            model_base_url=None,
+            langfuse_enabled=False,
+        )
+        store = ConversationStore(settings.conversation_db_path)
+        app = ChatApp(
+            graph=EmptyGraph(),
+            mcp_client=None,
+            tool_count=0,
+            store=store,
+            monitor=LangfuseMonitor(settings),
+        )
+
+        async with app.run_test(size=(100, 34)) as pilot:
+            await pilot.pause()
+            app._record_graph_event(
+                {
+                    "event": "on_tool_start",
+                    "name": "google_calendar__list_events",
+                    "metadata": {"subagent": "calendar"},
+                    "data": {"input": {"date": "Tuesday"}},
+                }
+            )
+            app._record_graph_event(
+                {
+                    "event": "on_tool_start",
+                    "name": "google_tasks__list_tasks",
+                    "metadata": {"subagent": "tasks"},
+                    "data": {"input": {"status": "open"}},
+                }
+            )
+            tabs = app.query_one("#agent-activity", TabbedContent)
+            tabs.active = "calendar-tab"
+            await pilot.pause()
+            assert tabs.active == "calendar-tab"
+            assert app._agent_activity["calendar"] == [
+                'Calling google_calendar__list_events {"date": "Tuesday"}'
+            ]
+            assert app._agent_activity["tasks"] == [
+                'Calling google_tasks__list_tasks {"status": "open"}'
+            ]
         store.close()
 
     asyncio.run(run())
