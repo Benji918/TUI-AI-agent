@@ -48,8 +48,16 @@ Footer {
     padding: 0 1;
 }
 
+#agent-activity {
+    height: 8;
+    min-height: 8;
+    border: round #313a55;
+    background: #111827;
+}
+
 #transcript {
     height: 1fr;
+    min-height: 5;
     border: round #313a55;
     background: #111827;
     padding: 1 2;
