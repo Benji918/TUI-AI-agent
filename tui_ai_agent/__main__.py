@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import asyncio
 import logging
 import os
@@ -90,7 +91,23 @@ async def _run(settings: Settings, log_dir: Path) -> None:
             await checkpointer_stack.aclose()
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Daymark terminal assistant")
+    parser.add_argument(
+        "--demo",
+        action="store_true",
+        help="run an offline scripted demo with synthetic calendar and task data",
+    )
+    arguments = parser.parse_args(argv)
+    if arguments.demo:
+        from tui_ai_agent.demo import run_demo
+
+        try:
+            asyncio.run(run_demo())
+        except KeyboardInterrupt:
+            pass
+        return
+
     try:
         log_dir = _configure_logging()
         load_dotenv(interpolate=False)
