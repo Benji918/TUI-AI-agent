@@ -262,7 +262,7 @@ def test_approval_is_explicit_and_never_displays_raw_arguments(
             assert app.query_one("#approval-prompt").display
             assert graph.approved is None
             assert _plain(app.query_one("#approval-details")) == (
-                "Calendar wants to create a calendar event."
+                "Calendar wants to create a calendar event “Design review”."
             )
             assert all(
                 "client_secret" not in item.content

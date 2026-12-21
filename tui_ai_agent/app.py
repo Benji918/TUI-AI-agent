@@ -562,21 +562,47 @@ class ChatApp(App[None]):
         return "Using a connected service"
 
     @staticmethod
-    def _format_tool_result(name: str, service: str, *, failed: bool = False) -> str:
+    def _format_calendar_result(name: str, result: Any, failed: bool) -> str:
         if failed:
-            if service == "Calendar":
-                return "Calendar couldn't complete that step. Details are in logs."
-            if service == "Tasks":
-                return "Tasks couldn't complete that step. Details are in logs."
+            return "Calendar couldn't complete that step. Details are in logs."
+        if any(action in name.lower() for action in ("create", "update", "delete")):
+            return "Calendar action completed."
+        return "Calendar result received."
+
+    @staticmethod
+    def _format_tasks_result(name: str, result: Any, failed: bool) -> str:
+        if failed:
+            return "Tasks couldn't complete that step. Details are in logs."
+        if any(action in name.lower() for action in ("create", "update", "delete")):
+            return "Task action completed."
+        return "Task result received."
+
+    @staticmethod
+    def _format_web_search_result(name: str, result: Any, failed: bool) -> str:
+        if failed:
+            return "Web search couldn't complete. Details are in logs."
+        return "Search results received."
+
+    @staticmethod
+    def _format_generic_tool_result(name: str, result: Any, failed: bool) -> str:
+        if failed:
             return "That step couldn't be completed. Details are in logs."
-        normalized = name.lower()
-        if "search" in normalized or "tavily" in normalized:
-            return "Search results received."
-        if service == "Calendar":
-            return "Calendar result received."
-        if service == "Tasks":
-            return "Task result received."
         return "Step completed."
+
+    def _format_tool_result(
+        self,
+        name: str,
+        service: str,
+        result: Any = None,
+        *,
+        failed: bool = False,
+    ) -> str:
+        formatter = {
+            "Calendar": self._format_calendar_result,
+            "Tasks": self._format_tasks_result,
+            "Web search": self._format_web_search_result,
+        }.get(service, self._format_generic_tool_result)
+        return formatter(name, result, failed)
 
     def _new_tool_block(self, service: str, summary: str) -> ToolBlock:
         self._tool_counter += 1
@@ -616,7 +642,9 @@ class ChatApp(App[None]):
                 await self._append_widget(block)
                 self._delegations[run_id] = block
                 self._tool_runs[run_id] = _ToolRun(block, delegated=True)
-                self.activity_logger.info("agent=%s status=running step=delegation", service.lower())
+                self.activity_logger.info(
+                    "agent=%s status=running step=delegation", service.lower()
+                )
             else:
                 run = self._tool_runs.pop(run_id, None)
                 if run is not None:
@@ -652,13 +680,17 @@ class ChatApp(App[None]):
                 )
 
             if parent is not None:
-                step_index = parent.add_step(
-                    self._format_tool_activity(name, parent.service)
-                )
+                activity = self._format_tool_activity(name, parent.service)
+                step_index = parent.add_step(activity)
                 self._tool_runs[run_id] = _ToolRun(
                     parent,
                     nested=True,
                     step_index=step_index,
+                )
+                self.activity_logger.info(
+                    "agent=%s status=running step=%s",
+                    parent.service.lower(),
+                    activity,
                 )
             else:
                 summary = self._format_tool_activity(name, service)
@@ -666,6 +698,11 @@ class ChatApp(App[None]):
                 await self._append_widget(block)
                 step_index = block.add_step(summary)
                 self._tool_runs[run_id] = _ToolRun(block, step_index=step_index)
+                self.activity_logger.info(
+                    "agent=%s status=running step=%s",
+                    service.lower(),
+                    summary,
+                )
 
             if is_write_tool(name):
                 self._write_runs.add(run_id)
@@ -683,9 +720,18 @@ class ChatApp(App[None]):
                 run.block.service,
                 data.get("error"),
             )
-        run.block.update_step(
-            run.step_index if run.step_index is not None else -1,
-            self._format_tool_result(name, run.block.service, failed=failed),
+        summary = self._format_tool_result(
+            name,
+            run.block.service,
+            data.get("output"),
+            failed=failed,
+        )
+        run.block.update_step(run.step_index if run.step_index is not None else -1, summary)
+        self.activity_logger.info(
+            "agent=%s status=%s step=%s",
+            run.block.service.lower(),
+            "failed" if failed else "done",
+            summary,
         )
         self._write_runs.discard(run_id)
         self._write_in_flight = bool(self._write_runs)
@@ -759,6 +805,22 @@ class ChatApp(App[None]):
             action = "complete"
         else:
             action = "create"
+        arguments = details.get("arguments")
+        title = None
+        if isinstance(arguments, dict):
+            for key in ("title", "summary", "task_title", "name"):
+                value = arguments.get(key)
+                if isinstance(value, str) and value.strip():
+                    candidate = " ".join(self._clean_display_text(value).split())
+                    unsafe_path = re.search(
+                        r"(?i)(?:client_secret[^ ]*\.json|token[^ ]*\.(?:json|pickle|pkl)|(?:^|\s)/(?:home|users)/)",
+                        candidate,
+                    )
+                    if not unsafe_path:
+                        title = candidate[:80]
+                    break
+        if title:
+            return f"{service} wants to {action} a {item} “{title}”."
         return f"{service} wants to {action} a {item}."
 
     def _show_approval(self, details: dict[str, Any] | None) -> None:
@@ -802,6 +864,7 @@ class ChatApp(App[None]):
         self._streaming_text = ""
         self._write_runs.clear()
         self._write_in_flight = False
+        self._approval_in_progress = False
         self._busy = True
         self._update_working_status()
         self._agent_worker = self.run_worker(
@@ -815,6 +878,8 @@ class ChatApp(App[None]):
     async def _run_request(self, text: str, revision: int) -> None:
         try:
             snapshot = await self.graph.aget_state(self._graph_config())
+            if revision != self._request_revision:
+                return
             start = len(snapshot.values.get("messages", []))
             with self.monitor.trace(
                 session_id=self.thread_id,
@@ -983,6 +1048,8 @@ class ChatApp(App[None]):
             "You",
             f"{'Approved' if approved else 'Declined'} the {service.lower()} action.",
         )
+        if revision != self._request_revision:
+            return
         self._agent_worker = self.run_worker(
             self._continue_approval(pending, approved, revision),
             name="daymark-approval",
@@ -998,8 +1065,12 @@ class ChatApp(App[None]):
         revision: int,
     ) -> None:
         decision = "approved" if approved else "rejected"
+        if revision != self._request_revision:
+            return
         try:
             snapshot = await self.graph.aget_state(self._graph_config())
+            if revision != self._request_revision:
+                return
             start = len(snapshot.values.get("messages", []))
             with self.monitor.trace(
                 session_id=self.thread_id,

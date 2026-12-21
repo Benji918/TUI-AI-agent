@@ -1,4 +1,7 @@
 import asyncio
+import os
+import subprocess
+import sys
 
 import pytest
 from langchain.agents import create_agent
@@ -106,6 +109,39 @@ def test_stdio_servers_get_separate_stderr_log_wrappers(monkeypatch, tmp_path) -
     assert logged["google_tasks"]["args"][1].endswith("google_tasks.log\"")
     assert logged["remote"] == connections["remote"]
     assert (tmp_path / ".daymark" / "logs").is_dir()
+
+
+def test_stdio_wrapper_keeps_protocol_stdout_and_captures_stderr(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    monkeypatch.setattr("tui_ai_agent.agent.Path.home", lambda: tmp_path)
+    logged = _mcp_connections_with_file_logs(
+        {
+            "google_calendar": {
+                "transport": "stdio",
+                "command": sys.executable,
+                "args": [
+                    "-c",
+                    "import sys; print('protocol'); print('diagnostic', file=sys.stderr)",
+                ],
+            }
+        }
+    )["google_calendar"]
+
+    completed = subprocess.run(
+        [logged["command"], *logged["args"]],
+        capture_output=True,
+        check=True,
+        env={**os.environ, "HOME": str(tmp_path)},
+        text=True,
+    )
+
+    assert completed.stdout == "protocol\n"
+    assert completed.stderr == ""
+    assert (
+        tmp_path / ".daymark" / "logs" / "google_calendar.log"
+    ).read_text(encoding="utf-8") == "diagnostic\n"
 
 
 def test_mcp_servers_load_concurrently() -> None:
