@@ -1,16 +1,16 @@
 Screen {
-    background: #0b1020;
-    color: #e6e9ef;
+    background: #101316;
+    color: #d7dddf;
 }
 
 Header {
-    background: #111827;
-    color: #c4a7e7;
+    background: #1a1f22;
+    color: #d7e5dc;
 }
 
 Footer {
-    background: #111827;
-    color: #a5adce;
+    background: #1a1f22;
+    color: #a1abad;
 }
 
 #app-layout {
@@ -21,47 +21,80 @@ Footer {
     width: 30;
     min-width: 24;
     padding: 1;
-    background: #111827;
-    border-right: solid #313a55;
+    background: #171b1e;
+    border-right: solid #30383c;
 }
 
 #history-heading {
     height: 2;
-    color: #8bd5ca;
+    color: #8fc89f;
     text-style: bold;
 }
 
 #history-list {
     height: 1fr;
     border: none;
-    background: #111827;
+    background: #171b1e;
+}
+
+ListItem {
+    padding: 0 1;
+}
+
+ListItem.--highlight {
+    background: #26332c;
+    color: #e4eee7;
 }
 
 #chat-area {
     width: 1fr;
-    padding: 1 2;
+    padding: 1 2 0 2;
 }
 
 #status-line {
     height: 2;
-    color: #a5adce;
+    color: #a6b0b1;
     padding: 0 1;
 }
 
 #agent-activity {
-    height: 8;
+    height: 10;
     min-height: 8;
-    border: round #313a55;
-    background: #111827;
+    border: round #30383c;
+    background: #171b1e;
+    margin-bottom: 1;
+}
+
+TabPane {
+    padding: 0 1;
+    background: #171b1e;
+}
+
+#coordinator-status,
+#calendar-status,
+#tasks-status {
+    height: 1;
+    padding: 0 1;
+}
+
+#activity-coordinator,
+#activity-calendar,
+#activity-tasks {
+    height: 1fr;
+    min-height: 3;
+    border: none;
+    background: #171b1e;
+    padding: 0 1;
+    scrollbar-color: #687478;
 }
 
 #transcript {
     height: 1fr;
     min-height: 5;
-    border: round #313a55;
-    background: #111827;
+    border: round #30383c;
+    background: #14181b;
     padding: 1 2;
-    scrollbar-color: #6e738d;
+    scrollbar-color: #687478;
 }
 
 #approval-panel {
@@ -69,12 +102,12 @@ Footer {
     max-height: 15;
     margin-top: 1;
     padding: 1 2;
-    border: heavy #f5a97f;
-    background: #25213b;
+    border: heavy #d9b976;
+    background: #211e17;
 }
 
 #approval-heading {
-    color: #f5a97f;
+    color: #e3c77f;
     text-style: bold;
 }
 
@@ -82,7 +115,7 @@ Footer {
     height: auto;
     max-height: 8;
     overflow-y: auto;
-    color: #cad3f5;
+    color: #d7dddf;
 }
 
 #approval-actions {
@@ -98,8 +131,8 @@ Footer {
 #message-input {
     width: 1fr;
     height: 3;
-    border: round #8bd5ca;
-    background: #111827;
+    border: round #75ae89;
+    background: #171b1e;
 }
 
 #send {
@@ -122,5 +155,29 @@ Footer {
     width: 1fr;
     height: 3;
     content-align: right middle;
-    color: #8087a2;
+    color: #869194;
+}
+
+Screen.-compact #chat-area {
+    padding: 0 1 0 1;
+}
+
+Screen.-compact #status-line {
+    height: 1;
+}
+
+Screen.-compact #agent-activity {
+    height: 6;
+    min-height: 6;
+    margin-bottom: 0;
+}
+
+Screen.-compact #transcript {
+    min-height: 2;
+    padding: 0 1;
+}
+
+Screen.-compact #composer {
+    height: 4;
+    margin-top: 0;
 }

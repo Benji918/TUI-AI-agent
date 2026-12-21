@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import re
 from typing import Any
 
 from langchain.agents import create_agent
-from langchain.tools import ToolRuntime, tool
+from langchain.tools import tool
 from langchain_core.messages import HumanMessage
+from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, StructuredTool
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from langchain_openai import ChatOpenAI
@@ -18,16 +20,19 @@ from tui_ai_agent.config import Settings
 SYSTEM_PROMPT = """\
 You are a thoughtful personal assistant in a terminal chat.
 Use web search for current or changing public information, without asking for approval.
-Delegate calendar questions and changes to the Calendar specialist, and task questions
-and changes to the Tasks specialist. When a request needs both, call both specialists
-in parallel and combine their results.
+Classify every request by the work it requires. If it needs calendar work and task-list
+work, call both specialists in the same assistant turn so LangGraph can run them in
+parallel, then combine their results. Do not handle a mixed request with only one
+specialist or call the two specialists sequentially.
 When the user mentions plans, deadlines, meetings, or follow-ups, suggest a calendar
 event or task when useful, and ask concise follow-up questions if required details
 are missing. Use read-only tools to answer questions about existing events or tasks.
 Every Google Calendar or Google Tasks write requires a human approval gate. Do not
 claim a change happened until the tool confirms it after approval. If the required
 MCP tools are not connected, explain that clearly and offer to help draft the details.
-Be concise, friendly, and explicit about dates and time zones.
+When reporting both domains, use short Calendar and Tasks headings with clear outcomes.
+Use concise Markdown, never raw JSON or tool payloads. Be friendly and explicit about
+dates and time zones.
 """
 
 _SPECIALISTS = {
@@ -35,11 +40,15 @@ _SPECIALISTS = {
         "calendar_agent",
         "You are the Google Calendar specialist. Use only your calendar tools. "
         "Report relevant event details clearly, including dates and time zones.",
+        "Use for calendar event lookups and changes. For a request that also needs "
+        "task-list work, call this together with tasks_agent in the same turn.",
     ),
     "google_tasks": (
         "tasks_agent",
         "You are the Google Tasks specialist. Use only your task tools. "
         "Report relevant task details clearly, including due dates when available.",
+        "Use for task-list lookups and changes. For a request that also needs "
+        "calendar work, call this together with calendar_agent in the same turn.",
     ),
 }
 
@@ -132,25 +141,35 @@ async def _load_mcp_tools_by_server(
 ) -> tuple[dict[str, list[BaseTool]], dict[str, str]]:
     tools_by_server: dict[str, list[BaseTool]] = {}
     failures: dict[str, str] = {}
-    for server_name in server_names:
+
+    async def load_server(
+        server_name: str,
+    ) -> tuple[str, list[BaseTool], str | None]:
         try:
-            tools_by_server[server_name] = await client.get_tools(server_name=server_name)
+            server_tools = await client.get_tools(server_name=server_name)
+            return server_name, server_tools, None
         except Exception as error:
             summary = _exception_summary(error)[:240]
             if server_name == "google_tasks":
                 summary += " Complete the one-time Google Tasks OAuth step in README.md."
-            failures[server_name] = summary
+            return server_name, [], summary
+
+    results = await asyncio.gather(*(load_server(name) for name in server_names))
+    for server_name, server_tools, failure in results:
+        tools_by_server[server_name] = server_tools
+        if failure is not None:
+            failures[server_name] = failure
     return tools_by_server, failures
 
 
 def _subagent_tool(name: str, description: str, agent: Any) -> BaseTool:
     @tool(name, description=description)
-    async def invoke_subagent(query: str, runtime: ToolRuntime) -> str:
-        metadata = dict(runtime.config.get("metadata", {}))
+    async def invoke_subagent(query: str, config: RunnableConfig) -> str:
+        metadata = dict(config.get("metadata", {}))
         metadata["subagent"] = name.removesuffix("_agent")
         result = await agent.ainvoke(
             {"messages": [HumanMessage(content=query)]},
-            config={**runtime.config, "metadata": metadata},
+            config={**config, "metadata": metadata},
         )
         messages = result.get("messages", [])
         return str(messages[-1].content) if messages else "The specialist returned no response."
@@ -189,7 +208,7 @@ async def build_agent(
         for server_name, server_tools in tools_by_server.items()
     }
     tools: list[BaseTool] = []
-    for server_name, (agent_name, prompt) in _SPECIALISTS.items():
+    for server_name, (agent_name, prompt, description) in _SPECIALISTS.items():
         server_tools = guarded_by_server.pop(server_name, [])
         if not server_tools:
             continue
@@ -197,7 +216,7 @@ async def build_agent(
         tools.append(
             _subagent_tool(
                 agent_name,
-                f"Handle relevant Google {server_name.removeprefix('google_')} questions and actions.",
+                description,
                 specialist,
             )
         )

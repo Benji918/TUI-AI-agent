@@ -8,7 +8,13 @@ from langchain_core.tools import tool
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.types import Command
 
-from tui_ai_agent.agent import _approval_guard, _subagent_tool, is_write_tool, load_mcp_tools
+from tui_ai_agent.agent import (
+    SYSTEM_PROMPT,
+    _approval_guard,
+    _subagent_tool,
+    is_write_tool,
+    load_mcp_tools,
+)
 
 
 def test_write_tools_are_identified_by_action_token() -> None:
@@ -23,6 +29,13 @@ def test_read_tools_do_not_require_write_approval() -> None:
     assert not is_write_tool("google_calendar_list_events")
     assert not is_write_tool("google_tasks_get_task")
     assert not is_write_tool("tavily_web_search")
+
+
+def test_mixed_calendar_and_task_requests_require_parallel_specialists() -> None:
+    assert "If it needs calendar work and task-list" in SYSTEM_PROMPT
+    assert "same assistant turn" in SYSTEM_PROMPT
+    assert "parallel" in SYSTEM_PROMPT
+    assert "short Calendar and Tasks headings" in SYSTEM_PROMPT
 
 
 def test_tavily_search_tool_is_read_only(monkeypatch) -> None:
@@ -60,6 +73,31 @@ def test_mcp_tool_loading_keeps_available_servers_when_one_fails() -> None:
     assert "README.md" in failures["google_tasks"]
 
 
+def test_mcp_servers_load_concurrently() -> None:
+    async def run() -> None:
+        both_started = asyncio.Event()
+        started = 0
+
+        class ConcurrentMCPClient:
+            async def get_tools(self, *, server_name: str):
+                nonlocal started
+                started += 1
+                if started == 2:
+                    both_started.set()
+                await asyncio.wait_for(both_started.wait(), timeout=2)
+                return []
+
+        tools, failures = await load_mcp_tools(
+            ConcurrentMCPClient(), ["google_calendar", "google_tasks"]
+        )
+
+        assert tools == []
+        assert failures == {}
+        assert started == 2
+
+    asyncio.run(run())
+
+
 def test_subagent_tool_passes_graph_config_and_identifies_specialist() -> None:
     async def run() -> None:
         class FakeAgent:
@@ -77,6 +115,55 @@ def test_subagent_tool_passes_graph_config_and_identifies_specialist() -> None:
             config={"metadata": {"trace_id": "trace-1"}},
         )
         assert result == "Team sync, Tuesday at 10 AM."
+
+    asyncio.run(run())
+
+
+def test_coordinator_runs_calendar_and_tasks_specialists_concurrently() -> None:
+    async def run() -> None:
+        both_started = asyncio.Event()
+        started = 0
+
+        class ConcurrentAgent:
+            async def ainvoke(self, value, config):
+                nonlocal started
+                started += 1
+                if started == 2:
+                    both_started.set()
+                await asyncio.wait_for(both_started.wait(), timeout=2)
+                return {"messages": [AIMessage(content="Specialist finished.")]}
+
+        calendar = _subagent_tool("calendar_agent", "Calendar specialist", ConcurrentAgent())
+        tasks = _subagent_tool("tasks_agent", "Tasks specialist", ConcurrentAgent())
+        model = ToolCallingFake(
+            responses=[
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "calendar_agent",
+                            "args": {"query": "Find tomorrow's events"},
+                            "id": "call-calendar",
+                            "type": "tool_call",
+                        },
+                        {
+                            "name": "tasks_agent",
+                            "args": {"query": "Find upcoming tasks"},
+                            "id": "call-tasks",
+                            "type": "tool_call",
+                        },
+                    ],
+                ),
+                AIMessage(content="Calendar and tasks checked."),
+            ]
+        )
+
+        result = await create_agent(model, [calendar, tasks]).ainvoke(
+            {"messages": [HumanMessage(content="Check my events and tasks.")]}
+        )
+
+        assert started == 2
+        assert result["messages"][-1].content == "Calendar and tasks checked."
 
     asyncio.run(run())
 

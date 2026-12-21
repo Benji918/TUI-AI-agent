@@ -1,10 +1,16 @@
 from __future__ import annotations
 
 import json
+import logging
+import asyncio
+from datetime import datetime
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.types import Command
+from rich.console import Group
+from rich.markdown import Markdown
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
@@ -31,6 +37,7 @@ class ChatApp(App[None]):
     SUB_TITLE = "Your calendar & task assistant"
 
     CSS_PATH = "styles.tcss"
+    VERTICAL_BREAKPOINTS = [(0, "-compact"), (29, "-standard")]
     BINDINGS = [
         ("ctrl+n", "new_chat", "New chat"),
         ("ctrl+h", "toggle_history", "History"),
@@ -43,8 +50,12 @@ class ChatApp(App[None]):
         graph: Any,
         mcp_client: Any,
         tool_count: int,
+        agent_loader: Callable[
+            [], Awaitable[tuple[Any, Any, int, dict[str, str], bool]]
+        ] | None = None,
         web_search_enabled: bool = False,
         mcp_failures: dict[str, str] | None = None,
+        activity_logger: logging.Logger | None = None,
         store: ConversationStore,
         monitor: LangfuseMonitor,
     ) -> None:
@@ -52,16 +63,26 @@ class ChatApp(App[None]):
         self.graph = graph
         self.mcp_client = mcp_client
         self.tool_count = tool_count
+        self.agent_loader = agent_loader
+        self._loading = agent_loader is not None
+        self._startup_error: str | None = None
+        self._startup_task: asyncio.Task[None] | None = None
         self.web_search_enabled = web_search_enabled
         self.mcp_failures = mcp_failures or {}
         self.store = store
         self.monitor = monitor
+        self.activity_logger = activity_logger or logging.getLogger("tui_ai_agent.activity")
         self.thread_id = store.ensure_conversation()
         self._history_ids: list[str] = []
         self._pending_approval: dict[str, Any] | None = None
         self._busy = False
         self._status_text = ""
-        self._agent_activity: dict[str, list[str]] = {
+        self._agent_status: dict[str, str] = {
+            "coordinator": "IDLE",
+            "calendar": "IDLE",
+            "tasks": "IDLE",
+        }
+        self._agent_activity: dict[str, list[tuple[str, str, str]]] = {
             "coordinator": [],
             "calendar": [],
             "tasks": [],
@@ -75,12 +96,15 @@ class ChatApp(App[None]):
                 yield ListView(id="history-list")
             with Vertical(id="chat-area"):
                 yield Static("", id="status-line")
-                with TabbedContent(id="agent-activity"):
+                with TabbedContent(initial="coordinator-tab", id="agent-activity"):
                     with TabPane("Coordinator", id="coordinator-tab"):
+                        yield Static("IDLE", id="coordinator-status")
                         yield RichLog(id="activity-coordinator", wrap=True, markup=False)
                     with TabPane("Calendar", id="calendar-tab"):
+                        yield Static("IDLE", id="calendar-status")
                         yield RichLog(id="activity-calendar", wrap=True, markup=False)
                     with TabPane("Tasks", id="tasks-tab"):
+                        yield Static("IDLE", id="tasks-status")
                         yield RichLog(id="activity-tasks", wrap=True, markup=False)
                 yield RichLog(id="transcript", wrap=True, markup=False, auto_scroll=True)
                 with Vertical(id="approval-panel"):
@@ -103,10 +127,56 @@ class ChatApp(App[None]):
         self.query_one("#sidebar", Vertical).display = False
         self._update_status()
         await self._refresh_history()
-        await self._load_conversation()
+        if self.graph is None:
+            self._add_message("Daymark", "Connecting to Calendar and Tasks services...")
+            if self.agent_loader is not None:
+                self._startup_task = asyncio.create_task(self._initialize_agent())
+        else:
+            await self._load_conversation()
+        self._set_busy(False)
+
+    async def on_unmount(self) -> None:
+        if self._startup_task and not self._startup_task.done():
+            self._startup_task.cancel()
+            await asyncio.gather(self._startup_task, return_exceptions=True)
+
+    async def _initialize_agent(self) -> None:
+        loader = self.agent_loader
+        if loader is None:
+            return
+        self._record_activity("coordinator", "RUNNING", "Loading MCP tools")
+        try:
+            result = await loader()
+            (
+                self.graph,
+                self.mcp_client,
+                self.tool_count,
+                self.mcp_failures,
+                self.web_search_enabled,
+            ) = result
+            self._loading = False
+            self._update_status()
+            await self._load_conversation()
+            self._record_activity("coordinator", "DONE", "Agent ready")
+            for server, details in self.mcp_failures.items():
+                self._add_message("Error", f"{server} MCP unavailable: {details}")
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            self._loading = False
+            self._startup_error = str(error)
+            self._update_status()
+            self._record_activity("coordinator", "FAILED", "Agent startup failed")
+            self._add_message("Error", f"Agent startup failed: {error}")
+        finally:
+            self._set_busy(False)
 
     def _update_status(self) -> None:
-        if self.tool_count:
+        if self._loading:
+            tools = "Connecting database and loading Google Calendar and Tasks tools..."
+        elif self._startup_error:
+            tools = "Agent startup failed"
+        elif self.tool_count:
             tools = f"{self.tool_count} Google MCP tools connected"
         else:
             tools = "No Google MCP tools connected"
@@ -129,12 +199,12 @@ class ChatApp(App[None]):
     async def _load_conversation(self) -> None:
         transcript = self.query_one("#transcript", RichLog)
         transcript.clear()
-        for agent, messages in self._agent_activity.items():
-            messages.clear()
-            self.query_one(f"#activity-{agent}", RichLog).clear()
+        self._clear_agent_activity()
         self._pending_approval = None
         self._show_approval(None)
         self._add_message("Daymark", "Hi! I can help organize plans, events, and tasks.")
+        if self.graph is None:
+            return
 
         snapshot = await self.graph.aget_state(self._graph_config())
         messages = snapshot.values.get("messages", [])
@@ -150,6 +220,7 @@ class ChatApp(App[None]):
     def _graph_config(self, callbacks: list[Any] | None = None) -> dict[str, Any]:
         config: dict[str, Any] = {
             "configurable": {"thread_id": self.thread_id},
+            "metadata": {"agent": "coordinator"},
         }
         if callbacks:
             config["callbacks"] = callbacks
@@ -166,15 +237,14 @@ class ChatApp(App[None]):
 
     def _add_message(self, speaker: str, content: str) -> None:
         styles = {
-            "You": "bold #8bd5ca",
-            "Daymark": "bold #c4a7e7",
-            "Error": "bold #ed8796",
+            "You": "bold #8fc89f",
+            "Daymark": "bold #8db4dc",
+            "Error": "bold #e18b82",
         }
-        line = Text(speaker.upper(), style=styles.get(speaker, "bold"))
-        line.append("\n")
-        line.append(content)
-        line.append("\n")
-        self.query_one("#transcript", RichLog).write(line)
+        header = Text(speaker.upper(), style=styles.get(speaker, "bold"))
+        header.append(f"  {datetime.now().strftime('%H:%M')}", style="#7e898e")
+        body = Markdown(content) if speaker == "Daymark" else Text(content)
+        self.query_one("#transcript", RichLog).write(Group(header, body, Text("")))
 
     def _render_message(self, message: Any) -> None:
         if isinstance(message, HumanMessage):
@@ -188,40 +258,103 @@ class ChatApp(App[None]):
             return content
         return json.dumps(content, ensure_ascii=False, default=str)
 
+    def _clear_agent_activity(self) -> None:
+        for agent in self._agent_activity:
+            self._agent_activity[agent].clear()
+            self._agent_status[agent] = "IDLE"
+            self.query_one(f"#{agent}-status", Static).update("IDLE")
+            self.query_one(f"#activity-{agent}", RichLog).clear()
+
+    @staticmethod
+    def _tool_label(name: str) -> str:
+        if name == "calendar_agent":
+            return "Calendar specialist"
+        if name == "tasks_agent":
+            return "Tasks specialist"
+        return (
+            name.replace("google_calendar", "Calendar")
+            .replace("google_tasks", "Tasks")
+            .replace("__", " / ")
+            .replace("_", " ")
+        )
+
+    def _record_activity(
+        self,
+        agent: str,
+        status: str,
+        step: str,
+        summary: str = "",
+    ) -> None:
+        colors = {
+            "IDLE": "#8a9498",
+            "RUNNING": "#8fc89f",
+            "DONE": "#8db4dc",
+            "FAILED": "#e18b82",
+            "APPROVAL": "#e2bd73",
+        }
+        summary = " ".join(summary.replace("**", "").replace("`", "").split())[:120]
+        self._agent_status[agent] = status
+        self._agent_activity[agent].append((status, step, summary))
+        self.query_one(f"#{agent}-status", Static).update(
+            Text(status, style=f"bold {colors.get(status, '#d4d9d9')}")
+        )
+        row = Text(datetime.now().strftime("%H:%M:%S"), style="#7e898e")
+        row.append(f"  {status:<8}", style=f"bold {colors.get(status, '#d4d9d9')}")
+        row.append(f" {step}", style="#d5dcdd")
+        if summary:
+            row.append(f"  {summary}", style="#a5afb2")
+        self.query_one(f"#activity-{agent}", RichLog).write(row)
+        self.activity_logger.info("agent=%s status=%s step=%s", agent, status.lower(), step)
+
     def _record_graph_event(self, event: dict[str, Any]) -> None:
         event_type = event.get("event", "")
         if event_type not in {"on_tool_start", "on_tool_end", "on_tool_error"}:
             return
         name = str(event.get("name", "tool"))
         metadata = event.get("metadata") or {}
+        data = event.get("data") or {}
+        specialist = {"calendar_agent": "calendar", "tasks_agent": "tasks"}.get(name)
+        if specialist:
+            label = "Calendar" if specialist == "calendar" else "Tasks"
+            if event_type == "on_tool_start":
+                self._record_activity("coordinator", "RUNNING", f"Dispatching {label}")
+                self._record_activity(specialist, "RUNNING", "Specialist started")
+            elif event_type == "on_tool_end":
+                summary = self._message_text(data.get("output", ""))
+                self._record_activity(specialist, "DONE", "Specialist returned", summary)
+                self._record_activity("coordinator", "RUNNING", f"Collected {label} result")
+            else:
+                summary = self._message_text(data.get("error", "Tool failed"))
+                self._record_activity(specialist, "FAILED", "Specialist failed", summary)
+                self._record_activity("coordinator", "FAILED", f"{label} specialist failed")
+            return
+
         agent = metadata.get("subagent")
         if agent not in {"calendar", "tasks"}:
-            if name == "calendar_agent" or "google_calendar" in name:
+            if "google_calendar" in name:
                 agent = "calendar"
-            elif name == "tasks_agent" or "google_tasks" in name:
+            elif "google_tasks" in name:
                 agent = "tasks"
             else:
                 agent = "coordinator"
-
-        data = event.get("data", {})
+        label = self._tool_label(name)
         if event_type == "on_tool_start":
-            detail = data.get("input")
-            suffix = f" {self._message_text(detail)[:240]}" if detail is not None else ""
-            message = f"Calling {name}{suffix}"
-        elif event_type == "on_tool_error":
-            message = f"{name} failed: {self._message_text(data.get('error', 'Unknown error'))[:400]}"
+            self._record_activity(agent, "RUNNING", f"Running {label}")
+        elif event_type == "on_tool_end":
+            summary = self._message_text(data.get("output", ""))
+            self._record_activity(agent, "RUNNING", f"Completed {label}", summary)
         else:
-            output = data.get("output")
-            suffix = f": {self._message_text(output)[:400]}" if output is not None else ""
-            message = f"{name} completed{suffix}"
-
-        self._agent_activity[agent].append(message)
-        log = self.query_one(f"#activity-{agent}", RichLog)
-        log.write(Text(message, style="cyan" if event_type == "on_tool_start" else "green"))
+            summary = self._message_text(data.get("error", "Tool failed"))
+            self._record_activity(agent, "FAILED", f"Failed {label}", summary)
 
     async def _invoke_graph(self, value: Any, config: dict[str, Any]) -> dict[str, Any]:
+        self._record_activity("coordinator", "RUNNING", "Planning request")
         if not hasattr(self.graph, "astream_events"):
-            return await self.graph.ainvoke(value, config=config)
+            result = await self.graph.ainvoke(value, config=config)
+            status = "APPROVAL" if result.get("__interrupt__") else "DONE"
+            step = "Waiting for approval" if status == "APPROVAL" else "Response ready"
+            self._record_activity("coordinator", status, step)
+            return result
 
         async for event in self.graph.astream_events(value, config=config, version="v2"):
             self._record_graph_event(event)
@@ -235,6 +368,9 @@ class ChatApp(App[None]):
         ]
         if interruptions:
             result["__interrupt__"] = interruptions
+        status = "APPROVAL" if interruptions else "DONE"
+        step = "Waiting for approval" if interruptions else "Response ready"
+        self._record_activity("coordinator", status, step)
         return result
 
     def _render_new_ai_messages(self, result: dict[str, Any], start: int) -> None:
@@ -295,10 +431,11 @@ class ChatApp(App[None]):
 
     async def _send_message(self, text: str) -> None:
         text = text.strip()
-        if not text or self._busy or self._pending_approval:
+        if not text or self.graph is None or self._loading or self._busy or self._pending_approval:
             return
         self.query_one("#message-input", Input).value = ""
         self._add_message("You", text)
+        self._clear_agent_activity()
         self.store.update_title_if_new(self.thread_id, text)
         self.store.touch(self.thread_id)
         snapshot = await self.graph.aget_state(self._graph_config())
@@ -318,6 +455,7 @@ class ChatApp(App[None]):
                 self._handle_result(result)
                 trace.update_output(self._trace_output(result, start))
         except Exception as error:
+            self._record_activity("coordinator", "FAILED", "Request failed", str(error))
             self._add_message("Error", str(error))
         finally:
             self._set_busy(False)
@@ -412,7 +550,12 @@ class ChatApp(App[None]):
     def _set_busy(self, busy: bool) -> None:
         self._busy = busy
         self._update_status()
-        self.query_one("#send", Button).disabled = busy or self._pending_approval is not None
+        unavailable = self.graph is None or self._loading
+        self.query_one("#send", Button).disabled = (
+            busy or unavailable or self._pending_approval is not None
+        )
         self.query_one("#approve", Button).disabled = busy
         self.query_one("#reject", Button).disabled = busy
-        self.query_one("#message-input", Input).disabled = busy or self._pending_approval is not None
+        self.query_one("#message-input", Input).disabled = (
+            busy or unavailable or self._pending_approval is not None
+        )
