@@ -3,13 +3,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import sys
+import warnings
 from contextlib import AsyncExitStack, contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
 from dotenv import load_dotenv
-from mcp.client.stdio import stdio_client
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
 from tui_ai_agent.agent import build_agent
@@ -20,16 +19,22 @@ from tui_ai_agent.observability import LangfuseMonitor
 from tui_ai_agent.storage import ConversationStore
 
 
-@contextmanager
-def _capture_mcp_stderr(log_path: Path) -> Iterator[None]:
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    with log_path.open("a", encoding="utf-8") as log_file:
-        original_defaults = stdio_client.__defaults__
-        stdio_client.__defaults__ = (log_file,)
-        try:
-            yield
-        finally:
-            stdio_client.__defaults__ = original_defaults
+_LOG = logging.getLogger(__name__)
+
+
+def _configure_logging() -> Path:
+    log_dir = Path.home() / ".daymark" / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+        handlers=[
+            logging.FileHandler(log_dir / "daymark.log", encoding="utf-8")
+        ],
+        force=True,
+    )
+    logging.captureWarnings(True)
+    return log_dir
 
 
 @contextmanager
@@ -47,14 +52,14 @@ def _activity_log(log_path: Path) -> Iterator[logging.Logger]:
         handler.close()
 
 
-async def _run(settings: Settings) -> None:
+async def _run(settings: Settings, log_dir: Path) -> None:
     settings.conversation_db_path.parent.mkdir(parents=True, exist_ok=True)
     os.environ.setdefault("LANGGRAPH_STRICT_MSGPACK", "true")
     checkpointer_stack = AsyncExitStack()
     checkpointer: Any | None = None
     store = ConversationStore(settings.conversation_db_path)
     monitor = LangfuseMonitor(settings)
-    activity_log_path = settings.conversation_db_path.with_name("agent-activity.log")
+    activity_log_path = log_dir / "activity.log"
 
     async def load_agent() -> tuple[Any, Any, int, dict[str, str], bool]:
         nonlocal checkpointer
@@ -86,17 +91,17 @@ async def _run(settings: Settings) -> None:
 
 
 def main() -> None:
-    load_dotenv(interpolate=False)
     try:
+        log_dir = _configure_logging()
+        load_dotenv(interpolate=False)
         settings = Settings.from_env()
-        mcp_log_path = settings.conversation_db_path.with_name("mcp-servers.log")
-        with _capture_mcp_stderr(mcp_log_path):
-            asyncio.run(_run(settings))
-    except (ValueError, OSError) as error:
-        print(f"Configuration error: {error}", file=sys.stderr)
-        raise SystemExit(2) from error
+        asyncio.run(_run(settings, log_dir))
     except KeyboardInterrupt:
         pass
+    except Exception:
+        _LOG.exception("Daymark startup failed")
+        print("Daymark couldn't start. Details are in logs.")
+        raise SystemExit(2) from None
 
 
 if __name__ == "__main__":
