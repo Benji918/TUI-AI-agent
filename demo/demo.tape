@@ -25,4 +25,4 @@ Wait+Screen /Tasks wants to create/
 Sleep 2s
 Type "1"
 Wait+Screen /Both are in/
-Sleep 7s
+Sleep 9s
