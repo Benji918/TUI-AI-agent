@@ -5,6 +5,9 @@ LangChain and LangGraph, a Textual interface, Google Calendar and Google Tasks
 MCP servers, a PostgreSQL checkpointer, Tavily web search, and optional Langfuse
 tracing.
 
+![Daymark demo](demo/demo.gif)
+
+Run `uv run main.py --demo` to explore an offline demo with synthetic data.
 
 [![GitHub stars](https://img.shields.io/github/stars/Benji918/TUI-AI-agent?style=social)](https://github.com/Benji918/TUI-AI-agent/stargazers)
 [![GitHub forks](https://img.shields.io/github/forks/Benji918/TUI-AI-agent)](https://github.com/Benji918/TUI-AI-agent/fork)
