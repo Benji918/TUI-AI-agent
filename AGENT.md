@@ -17,3 +17,4 @@
   for a quick syntax check.
 - Never commit `.env`, OAuth client secrets, tokens, or the `.data/` database.
 - Keep Langfuse metadata free of message contents and tool argument values.
+- Always update the chagelog.md for the new things added

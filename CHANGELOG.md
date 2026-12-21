@@ -17,3 +17,9 @@ versioned release is implied.
   PostgreSQL checkpoint persistence, approval interrupts, Tavily web search, and
   optional Langfuse monitoring.
 - Project README and application startup and migration documentation.
+- Parallel Calendar and Tasks specialists for mixed requests, with agent activity
+    and MCP server diagnostics logged outside the Textual interface.
+- Structured coordinator and specialist activity tabs, cleaner Markdown replies,
+    and a more readable terminal workspace.
+- TUI now opens before background database/agent initialization; Calendar and Tasks
+    tool discovery runs concurrently.

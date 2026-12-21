@@ -201,7 +201,14 @@ personal calendar or task data. Set `LANGFUSE_ENABLED=false` to disable it.
 
 - **History** toggles the conversation list.
 - **New chat** creates a persisted thread.
+- **Coordinator, Calendar, and Tasks** tabs show concise live dispatch, specialist,
+  tool, and result status. Assistant replies render Markdown instead of raw syntax.
+- The TUI opens before database and MCP initialization; chat input becomes available
+  when the agent is ready.
 - **Approve / Reject** only appear when a write tool requests approval.
+- Agent tool-call events and MCP server diagnostics are logged outside the TUI to
+  `.data/agent-activity.log` and `.data/mcp-servers.log` respectively. View them in
+  another terminal with `tail -f .data/agent-activity.log .data/mcp-servers.log`.
 - **Enter** sends a message; **Ctrl+H**, **Ctrl+N**, and **Ctrl+Q** toggle history,
   start a chat, and quit.
 

@@ -4,3 +4,5 @@
 client_secret_*.json
 __pycache__/
 .pytest_cache/
+.github/skills/
+.github/agents/
