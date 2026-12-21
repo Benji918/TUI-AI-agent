@@ -1,183 +1,283 @@
+$daymark-background: transparent;
+$daymark-foreground: $text;
+$daymark-accent: #D77757;
+$daymark-dim: #8a8a8a;
+$daymark-success: #4EBA65;
+$daymark-error: #FF6B80;
+
+$markdown-h1-color: $daymark-foreground;
+$markdown-h2-color: $daymark-foreground;
+$markdown-h3-color: $daymark-foreground;
+$markdown-h4-color: $daymark-foreground;
+$markdown-h5-color: $daymark-foreground;
+$markdown-h6-color: $daymark-foreground;
+$markdown-h1-background: transparent;
+$markdown-h2-background: transparent;
+$markdown-h3-background: transparent;
+$markdown-h4-background: transparent;
+$markdown-h5-background: transparent;
+$markdown-h6-background: transparent;
+$markdown-h1-text-style: bold;
+$markdown-h2-text-style: bold;
+$markdown-h3-text-style: bold;
+$markdown-h4-text-style: bold;
+$markdown-h5-text-style: bold;
+$markdown-h6-text-style: bold;
+
 Screen {
-    background: #101316;
-    color: #d7dddf;
+    background: $daymark-background;
+    color: $daymark-foreground;
 }
 
-Header {
-    background: #1a1f22;
-    color: #d7e5dc;
+#app-shell {
+    width: 100%;
+    height: 100%;
+    align-horizontal: center;
+    background: transparent;
 }
 
-Footer {
-    background: #1a1f22;
-    color: #a1abad;
-}
-
-#app-layout {
+#content {
+    width: 100%;
+    max-width: 108;
     height: 1fr;
-}
-
-#sidebar {
-    width: 30;
-    min-width: 24;
-    padding: 1;
-    background: #171b1e;
-    border-right: solid #30383c;
-}
-
-#history-heading {
-    height: 2;
-    color: #8fc89f;
-    text-style: bold;
-}
-
-#history-list {
-    height: 1fr;
-    border: none;
-    background: #171b1e;
-}
-
-ListItem {
-    padding: 0 1;
-}
-
-ListItem.--highlight {
-    background: #26332c;
-    color: #e4eee7;
-}
-
-#chat-area {
-    width: 1fr;
     padding: 1 2 0 2;
 }
 
-#status-line {
-    height: 2;
-    color: #a6b0b1;
+#welcome {
+    height: auto;
     padding: 0 1;
-}
-
-#agent-activity {
-    height: 10;
-    min-height: 8;
-    border: round #30383c;
-    background: #171b1e;
     margin-bottom: 1;
+    border: round $daymark-dim;
+    background: transparent;
 }
 
-TabPane {
-    padding: 0 1;
-    background: #171b1e;
-}
-
-#coordinator-status,
-#calendar-status,
-#tasks-status {
+#welcome-title {
     height: 1;
-    padding: 0 1;
+    color: $daymark-accent;
+    text-style: bold;
 }
 
-#activity-coordinator,
-#activity-calendar,
-#activity-tasks {
-    height: 1fr;
-    min-height: 3;
-    border: none;
-    background: #171b1e;
-    padding: 0 1;
-    scrollbar-color: #687478;
+#welcome-description {
+    height: 1;
+    color: $daymark-foreground;
+}
+
+#service-status {
+    height: 1;
+    layout: horizontal;
+}
+
+.service-label {
+    width: auto;
+    color: $daymark-dim;
+}
+
+.service-separator {
+    width: 3;
+    color: $daymark-dim;
+    content-align: center middle;
+}
+
+.service-dot {
+    width: 2;
+    padding-left: 1;
+    color: $daymark-dim;
+}
+
+.service-dot.connected {
+    color: $daymark-success;
+}
+
+.service-dot.unavailable {
+    color: $daymark-error;
+}
+
+.service-dot.inactive {
+    color: $daymark-dim;
+}
+
+.service-dot.connecting {
+    color: $daymark-accent;
+    text-style: blink;
 }
 
 #transcript {
+    width: 100%;
     height: 1fr;
-    min-height: 5;
-    border: round #30383c;
-    background: #14181b;
-    padding: 1 2;
-    scrollbar-color: #687478;
+    min-height: 1;
+    padding: 0 1;
+    background: transparent;
+    scrollbar-size-vertical: 0;
+    scrollbar-color: $daymark-dim 20%;
+    scrollbar-color-hover: $daymark-dim 45%;
+    scrollbar-color-active: $daymark-dim 65%;
 }
 
-#approval-panel {
+.transcript-message {
+    width: 100%;
     height: auto;
-    max-height: 15;
-    margin-top: 1;
-    padding: 1 2;
-    border: heavy #d9b976;
-    background: #211e17;
+    margin-bottom: 1;
+    background: transparent;
 }
 
-#approval-heading {
-    color: #e3c77f;
+.message-row {
+    width: 100%;
+    height: auto;
+    layout: horizontal;
+}
+
+.assistant-marker,
+.user-marker,
+.error-marker {
+    width: 2;
+    min-width: 2;
+    padding-right: 1;
+}
+
+.assistant-marker {
+    color: $daymark-accent;
+}
+
+.user-marker {
+    color: $daymark-dim;
+}
+
+.error-marker {
+    color: $daymark-error;
+}
+
+.user-content {
+    width: 1fr;
+    color: $daymark-dim;
+    overflow-x: hidden;
+}
+
+.message-content {
+    width: 1fr;
+    height: auto;
+    padding: 0;
+    margin: 0;
+    background: transparent;
+}
+
+MarkdownH1,
+MarkdownH2,
+MarkdownH3,
+MarkdownH4,
+MarkdownH5,
+MarkdownH6 {
+    color: $daymark-foreground;
+    background: transparent;
+    text-style: bold;
+}
+
+MarkdownHorizontalRule {
+    display: none;
+}
+
+MarkdownParagraph {
+    margin: 0;
+}
+
+.tool-block {
+    width: 100%;
+    height: auto;
+    margin-bottom: 1;
+    background: transparent;
+}
+
+.tool-heading {
+    width: 100%;
+    height: auto;
+    layout: horizontal;
+}
+
+.tool-marker {
+    width: 2;
+    min-width: 2;
+    padding-right: 1;
+    color: $daymark-dim;
+}
+
+.tool-marker.running {
+    color: $daymark-accent;
+    text-style: blink;
+}
+
+.tool-marker.success {
+    color: $daymark-success;
+}
+
+.tool-marker.failure {
+    color: $daymark-error;
+}
+
+.tool-title {
+    width: 1fr;
+    color: $daymark-foreground;
+    overflow-x: hidden;
+}
+
+.tool-result {
+    width: 100%;
+    height: auto;
+    padding-left: 2;
+    color: $daymark-dim;
+    overflow-x: hidden;
+}
+
+#working-status {
+    height: 1;
+    color: $daymark-accent;
+    text-style: blink;
+}
+
+#approval-prompt {
+    width: 100%;
+    height: auto;
+    padding: 0 1;
+    margin-bottom: 1;
+    border: round $daymark-accent;
+    background: transparent;
+}
+
+#approval-title {
+    height: 1;
+    color: $daymark-accent;
     text-style: bold;
 }
 
 #approval-details {
     height: auto;
-    max-height: 8;
-    overflow-y: auto;
-    color: #d7dddf;
+    color: $daymark-foreground;
+    overflow-x: hidden;
 }
 
-#approval-actions {
-    height: 3;
-    align-horizontal: right;
-}
-
-#composer {
-    height: 5;
-    margin-top: 1;
+#approval-options {
+    height: auto;
+    color: $daymark-dim;
+    overflow-x: hidden;
 }
 
 #message-input {
-    width: 1fr;
-    height: 3;
-    border: round #75ae89;
-    background: #171b1e;
+    width: 100%;
+    height: auto;
+    min-height: 3;
+    max-height: 7;
+    padding: 0 1;
+    border: round $daymark-accent;
+    background: transparent;
+    overflow-x: hidden;
+    scrollbar-size-vertical: 0;
 }
 
-#send {
-    width: 14;
-    margin-left: 1;
-}
-
-#toolbar {
-    height: 3;
-    align-vertical: middle;
-}
-
-#history,
-#new-chat {
-    min-width: 14;
-    margin-right: 1;
+#message-input:focus {
+    border: round $daymark-accent;
 }
 
 #hint {
-    width: 1fr;
-    height: 3;
-    content-align: right middle;
-    color: #869194;
-}
-
-Screen.-compact #chat-area {
-    padding: 0 1 0 1;
-}
-
-Screen.-compact #status-line {
     height: 1;
+    padding-left: 1;
+    color: $daymark-dim;
 }
 
-Screen.-compact #agent-activity {
-    height: 6;
-    min-height: 6;
-    margin-bottom: 0;
-}
-
-Screen.-compact #transcript {
-    min-height: 2;
-    padding: 0 1;
-}
-
-Screen.-compact #composer {
-    height: 4;
-    margin-top: 0;
-}

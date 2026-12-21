@@ -172,10 +172,10 @@ and migration versioning. The app also runs this idempotent setup on startup.
 The migration command can be run again safely after package upgrades.
 
 The local conversation list and display titles remain in
-`.data/conversations.sqlite3`, configurable with `CONVERSATION_DB_PATH`. Use the
-History button (or `Ctrl+H`) to switch conversations; use New chat (or `Ctrl+N`)
-to begin another thread. A pending approval is restored when its conversation is
-opened again.
+`.data/conversations.sqlite3`, configurable with `CONVERSATION_DB_PATH`. Use
+`/history` or `Ctrl+H` to list conversations and `/history N` to open one. Use
+`/new` or `Ctrl+N` to begin another thread. A pending approval is restored when
+its conversation is opened again.
 
 Set `LANGGRAPH_STRICT_MSGPACK=true` to restrict checkpoint deserialization;
 Daymark enables it by default.
@@ -199,18 +199,20 @@ personal calendar or task data. Set `LANGFUSE_ENABLED=false` to disable it.
 <a id="interface"></a>
 ## 🖥️ Interface
 
-- **History** toggles the conversation list.
-- **New chat** creates a persisted thread.
-- **Coordinator, Calendar, and Tasks** tabs show concise live dispatch, specialist,
-  tool, and result status. Assistant replies render Markdown instead of raw syntax.
+- **`/history`** (or **Ctrl+H**) lists saved conversations; use `/history N` to open one.
+- The single-column transcript shows Markdown replies and compact, collapsible
+  specialist/tool activity. Press **Ctrl+O** to expand or collapse activity details.
 - The TUI opens before database and MCP initialization; chat input becomes available
   when the agent is ready.
-- **Approve / Reject** only appear when a write tool requests approval.
-- Agent tool-call events and MCP server diagnostics are logged outside the TUI to
-  `.data/agent-activity.log` and `.data/mcp-servers.log` respectively. View them in
-  another terminal with `tail -f .data/agent-activity.log .data/mcp-servers.log`.
-- **Enter** sends a message; **Ctrl+H**, **Ctrl+N**, and **Ctrl+Q** toggle history,
-  start a chat, and quit.
+- Every Calendar or Tasks write still requires explicit approval; **1** approves
+  the pending action and **2** rejects it.
+- **Enter** sends and **Shift+Enter** adds a line. **Esc** interrupts the current
+  request; if a write was already running, check Calendar or Tasks before retrying.
+- Type **`/help`** or **`?`** on an empty prompt for shortcuts. **Ctrl+H**, **Ctrl+N**,
+  and **Ctrl+Q** list history, start a chat, and quit.
+- Python logs, warnings, Langfuse messages, activity, and each MCP server's stderr
+  are written under `~/.daymark/logs/`. MCP protocol stdout is left untouched, and
+  diagnostic details are not rendered in the TUI.
 
 <a id="development"></a>
 ## 🧪 Development

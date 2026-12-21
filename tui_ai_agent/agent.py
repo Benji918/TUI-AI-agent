@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import logging
 import re
+from pathlib import Path
 from typing import Any
 
 from langchain.agents import create_agent
@@ -15,6 +18,9 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.types import interrupt
 
 from tui_ai_agent.config import Settings
+
+
+_LOG = logging.getLogger(__name__)
 
 
 SYSTEM_PROMPT = """\
@@ -120,10 +126,31 @@ def _approval_guard(tool: BaseTool) -> StructuredTool:
     )
 
 
-def _exception_summary(error: BaseException) -> str:
-    if isinstance(error, BaseExceptionGroup):
-        return "; ".join(_exception_summary(item) for item in error.exceptions)
-    return str(error).strip() or type(error).__name__
+def _mcp_connections_with_file_logs(
+    connections: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    log_dir = Path.home() / ".daymark" / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    logged_connections: dict[str, dict[str, Any]] = {}
+    for server_name, connection in connections.items():
+        logged = dict(connection)
+        if logged.get("transport") == "stdio":
+            safe_name = re.sub(r"[^A-Za-z0-9._-]+", "-", server_name).strip("-.")
+            if not safe_name or safe_name != server_name:
+                suffix = hashlib.sha256(server_name.encode("utf-8")).hexdigest()[:8]
+                safe_name = f"{safe_name or 'mcp'}-{suffix}"
+            command = str(logged["command"])
+            arguments = list(logged.get("args", []))
+            log_file = f"{safe_name}.log"
+            logged["command"] = "bash"
+            logged["args"] = [
+                "-c",
+                f'exec "$0" "$@" 2>>"$HOME/.daymark/logs/{log_file}"',
+                command,
+                *arguments,
+            ]
+        logged_connections[server_name] = logged
+    return logged_connections
 
 
 async def load_mcp_tools(
@@ -148,8 +175,9 @@ async def _load_mcp_tools_by_server(
         try:
             server_tools = await client.get_tools(server_name=server_name)
             return server_name, server_tools, None
-        except Exception as error:
-            summary = _exception_summary(error)[:240]
+        except Exception:
+            _LOG.exception("MCP server %s failed to initialize", server_name)
+            summary = "Connection failed. Details are in logs."
             if server_name == "google_tasks":
                 summary += " Complete the one-time Google Tasks OAuth step in README.md."
             return server_name, [], summary
@@ -192,7 +220,7 @@ async def build_agent(
         base_url=settings.model_base_url,
     )
     client = MultiServerMCPClient(
-        settings.mcp_servers,
+        _mcp_connections_with_file_logs(settings.mcp_servers),
         tool_name_prefix=True,
     )
     tools_by_server, mcp_failures = await _load_mcp_tools_by_server(

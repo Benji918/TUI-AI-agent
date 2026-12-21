@@ -1,39 +1,25 @@
 import asyncio
-import sys
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from langchain_core.messages import AIMessage
-from mcp.client.stdio import stdio_client
-from textual.containers import Vertical
-from textual.widgets import Input, TabbedContent
+from langchain_core.messages import AIMessage, AIMessageChunk
+from langgraph.types import Command
+from textual.widgets import Footer, Header
 
-from tui_ai_agent.app import ChatApp
-from tui_ai_agent.__main__ import _capture_mcp_stderr
+from tui_ai_agent.app import ChatApp, PromptArea, ToolBlock, TranscriptMessage
 from tui_ai_agent.config import Settings
 from tui_ai_agent.observability import LangfuseMonitor
 from tui_ai_agent.storage import ConversationStore
 
 
-def test_mcp_stderr_is_captured_without_redirecting_textual_stderr(tmp_path: Path) -> None:
-    log_path = tmp_path / "mcp-servers.log"
-    original_defaults = stdio_client.__defaults__
-    original_stderr = sys.stderr
-
-    with _capture_mcp_stderr(log_path):
-        assert stdio_client.__defaults__ is not None
-        stdio_client.__defaults__[0].write("MCP server diagnostic\n")
-        stdio_client.__defaults__[0].flush()
-        assert sys.stderr is original_stderr
-
-    assert log_path.read_text(encoding="utf-8") == "MCP server diagnostic\n"
-    assert stdio_client.__defaults__ == original_defaults
-
-
 class EmptyGraph:
     async def aget_state(self, config):
-        return SimpleNamespace(values={}, tasks=())
+        return SimpleNamespace(values={"messages": []}, tasks=())
+
+    async def ainvoke(self, value, config):
+        return {"messages": [*value["messages"], AIMessage(content="A concise reply.")]}
 
 
 class PendingApprovalGraph:
@@ -50,27 +36,376 @@ class PendingApprovalGraph:
                         SimpleNamespace(
                             value={
                                 "kind": "tool_approval",
-                                "tool_name": "calendar_create_event",
+                                "tool_name": "google_calendar_create_event",
                                 "description": "Create an event",
-                                "arguments": {"title": "Design review"},
+                                "arguments": {
+                                    "title": "Design review",
+                                    "client_secret": "/private/client_secret.json",
+                                },
                             }
                         ),
                     )
                 ),
             )
-        return SimpleNamespace(values={}, tasks=tasks)
+        return SimpleNamespace(values={"messages": []}, tasks=tasks)
 
     async def ainvoke(self, command, config):
+        assert isinstance(command, Command)
         self.approved = command.resume["approved"]
         self.pending = False
         return {"messages": [AIMessage(content="The request was handled.")]}
 
 
-def test_tui_mounts_while_agent_loader_runs_in_background(tmp_path: Path) -> None:
+class TwoSpecialistGraph:
+    def __init__(self) -> None:
+        self.release = asyncio.Event()
+        self.started = asyncio.Event()
+        self.cancelled = asyncio.Event()
+        self.messages = []
+
+    async def aget_state(self, config):
+        return SimpleNamespace(values={"messages": list(self.messages)}, tasks=())
+
+    async def astream_events(self, value, config, version):
+        self.messages.extend(value["messages"])
+        yield {
+            "event": "on_tool_start",
+            "name": "calendar_agent",
+            "run_id": "calendar-run",
+            "parent_ids": [],
+            "metadata": {},
+            "data": {"input": {"query": "Check this week"}},
+        }
+        yield {
+            "event": "on_tool_start",
+            "name": "tasks_agent",
+            "run_id": "tasks-run",
+            "parent_ids": [],
+            "metadata": {},
+            "data": {"input": {"query": "Check upcoming tasks"}},
+        }
+        for service, run_id, tool_prefix in (
+            ("calendar", "calendar-run", "google_calendar"),
+            ("tasks", "tasks-run", "google_tasks"),
+        ):
+            for index in range(4):
+                yield {
+                    "event": "on_tool_start",
+                    "name": f"{tool_prefix}__list_items",
+                    "run_id": f"{service}-tool-{index}",
+                    "parent_ids": [run_id],
+                    "metadata": {"subagent": service},
+                    "data": {"input": {"query": "private values are not rendered"}},
+                }
+        self.started.set()
+        try:
+            await self.release.wait()
+        except asyncio.CancelledError:
+            self.cancelled.set()
+            raise
+
+        for service, run_id, tool_prefix in (
+            ("calendar", "calendar-run", "google_calendar"),
+            ("tasks", "tasks-run", "google_tasks"),
+        ):
+            for index in range(4):
+                yield {
+                    "event": "on_tool_end",
+                    "name": f"{tool_prefix}__list_items",
+                    "run_id": f"{service}-tool-{index}",
+                    "parent_ids": [run_id],
+                    "metadata": {"subagent": service},
+                    "data": {"output": '{"token":"/private/token.json"}'},
+                }
+        for service, run_id in (("calendar", "calendar-run"), ("tasks", "tasks-run")):
+            yield {
+                "event": "on_tool_end",
+                "name": f"{service}_agent",
+                "run_id": run_id,
+                "parent_ids": [],
+                "metadata": {},
+                "data": {"output": "Internal sub-agent result"},
+            }
+        yield {
+            "event": "on_chat_model_stream",
+            "name": "ChatOpenAI",
+            "run_id": "model-run",
+            "parent_ids": [],
+            "metadata": {},
+            "data": {"chunk": AIMessageChunk(content="Both services are checked.")},
+        }
+        self.messages.append(AIMessage(content="Both services are checked."))
+
+
+class FailingGraph(EmptyGraph):
+    async def ainvoke(self, value, config):
+        raise RuntimeError(
+            "Traceback at /home/user/client_secret-private.json "
+            "with OPENAI_API_KEY=secret-value and /home/user/token.json"
+        )
+
+
+def _app(
+    tmp_path: Path,
+    graph,
+    *,
+    agent_loader=None,
+) -> tuple[ChatApp, ConversationStore]:
+    settings = Settings(
+        database_url=None,
+        conversation_db_path=tmp_path / "conversations.sqlite3",
+        mcp_servers={},
+        model_name="test",
+        model_api_key="not-used",
+        model_base_url=None,
+        langfuse_enabled=False,
+    )
+    store = ConversationStore(settings.conversation_db_path)
+    app = ChatApp(
+        graph=graph,
+        mcp_client=None,
+        tool_count=2,
+        agent_loader=agent_loader,
+        store=store,
+        monitor=LangfuseMonitor(settings),
+    )
+    return app, store
+
+
+def _plain(widget) -> str:
+    rendered = widget.render()
+    return getattr(rendered, "plain", str(rendered))
+
+
+@pytest.mark.parametrize("size", [(80, 24), (160, 45)])
+def test_single_column_ui_fits_and_keeps_prompt_focused(tmp_path: Path, size) -> None:
+    async def run() -> None:
+        app, store = _app(tmp_path, EmptyGraph())
+        async with app.run_test(size=size):
+            prompt = app.query_one("#message-input", PromptArea)
+            assert prompt.has_focus
+            assert not app.query(Header)
+            assert not app.query(Footer)
+            assert not app.query("Button")
+            assert not app.query("TabbedContent")
+            for selector in ("#welcome", "#transcript", "#message-input"):
+                assert app.query_one(selector).region.right <= size[0]
+            assert app.query_one("#message-input").region.bottom <= size[1]
+        store.close()
+
+    asyncio.run(run())
+
+
+def test_enter_sends_markdown_and_keeps_history_shortcuts(tmp_path: Path) -> None:
+    async def run() -> None:
+        app, store = _app(tmp_path, EmptyGraph())
+        async with app.run_test(size=(80, 24)) as pilot:
+            prompt = app.query_one("#message-input", PromptArea)
+            prompt.text = "Show my next event"
+            await pilot.press("enter")
+            worker = app._agent_worker
+            assert worker is not None
+            await worker.wait()
+            assert any(
+                item.speaker == "You" and item.content == "Show my next event"
+                for item in app.query(TranscriptMessage)
+            )
+            assert any(
+                item.speaker == "Daymark" and "A concise reply." in item.content
+                for item in app.query(TranscriptMessage)
+            )
+
+            await pilot.press("?")
+            assert any(
+                "Shortcuts" in item.content for item in app.query(TranscriptMessage)
+            )
+            prompt.text = "/new"
+            await pilot.press("enter")
+            assert len(store.list_conversations()) == 2
+            await pilot.press("ctrl+h")
+            assert any(
+                "Recent conversations" in item.content
+                for item in app.query(TranscriptMessage)
+            )
+        store.close()
+
+    asyncio.run(run())
+
+
+def test_shift_enter_adds_a_line_to_the_growing_prompt(tmp_path: Path) -> None:
+    async def run() -> None:
+        app, store = _app(tmp_path, EmptyGraph())
+        async with app.run_test(size=(80, 24)) as pilot:
+            prompt = app.query_one("#message-input", PromptArea)
+            prompt.text = "First line"
+            prompt.move_cursor((0, len(prompt.text)))
+            original_height = prompt.region.height
+            await pilot.press("shift+enter")
+            await pilot.pause()
+            assert prompt.text.startswith("First line\n")
+            assert prompt.region.height > original_height
+        store.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(("key", "approved"), [("1", True), ("2", False)])
+def test_approval_is_explicit_and_never_displays_raw_arguments(
+    tmp_path: Path,
+    key: str,
+    approved: bool,
+) -> None:
+    async def run() -> None:
+        graph = PendingApprovalGraph()
+        app, store = _app(tmp_path, graph)
+        async with app.run_test(size=(80, 24)) as pilot:
+            assert app.query_one("#approval-prompt").display
+            assert graph.approved is None
+            assert _plain(app.query_one("#approval-details")) == (
+                "Calendar wants to create a calendar event “Design review”."
+            )
+            assert all(
+                "client_secret" not in item.content
+                and "/private/" not in item.content
+                for item in app.query(TranscriptMessage)
+            )
+            await pilot.press(key)
+            await pilot.pause()
+            assert app._agent_worker is not None
+            await app._agent_worker.wait()
+            assert graph.approved is approved
+            assert not app.query_one("#approval-prompt").display
+        store.close()
+
+    asyncio.run(run())
+
+
+def test_parallel_specialists_nest_steps_and_ctrl_o_expands_results(
+    tmp_path: Path,
+) -> None:
+    async def run() -> None:
+        graph = TwoSpecialistGraph()
+        app, store = _app(tmp_path, graph)
+        async with app.run_test(size=(80, 24)) as pilot:
+            prompt = app.query_one("#message-input", PromptArea)
+            prompt.text = "Check my calendar and tasks"
+            await pilot.press("enter")
+            await asyncio.wait_for(graph.started.wait(), timeout=2)
+            await pilot.pause()
+
+            blocks = list(app.query(ToolBlock))
+            assert len(blocks) == 2
+            assert {block.service for block in blocks} == {"Calendar", "Tasks"}
+            assert all(len(block.steps) == 4 for block in blocks)
+            assert all("+1 more tool uses" in _plain(block.query_one("#result")) for block in blocks)
+            for selector in ("#working-status", "#message-input", "#hint"):
+                region = app.query_one(selector).region
+                assert region.height > 0 and region.bottom <= 24, (selector, region)
+
+            graph.release.set()
+            assert app._agent_worker is not None
+            await app._agent_worker.wait()
+            assert all(block.status == "success" for block in blocks)
+            assert all("Done (4 tool uses" in _plain(block.query_one("#result")) for block in blocks)
+            assert all(
+                "/private/token.json" not in _plain(block.query_one("#result"))
+                for block in blocks
+            )
+
+            await pilot.press("ctrl+o")
+            assert all(
+                "Calendar result received." in _plain(block.query_one("#result"))
+                or "Task result received." in _plain(block.query_one("#result"))
+                for block in blocks
+            )
+        store.close()
+
+    asyncio.run(run())
+
+
+def test_escape_cancels_worker_and_reports_unknown_write_outcome(tmp_path: Path) -> None:
+    class InFlightWriteGraph(TwoSpecialistGraph):
+        async def astream_events(self, value, config, version):
+            self.messages.extend(value["messages"])
+            yield {
+                "event": "on_tool_start",
+                "name": "calendar_agent",
+                "run_id": "calendar-run",
+                "parent_ids": [],
+                "metadata": {},
+                "data": {"input": {"query": "Create an event"}},
+            }
+            yield {
+                "event": "on_tool_start",
+                "name": "google_calendar__create_event",
+                "run_id": "write-run",
+                "parent_ids": ["calendar-run"],
+                "metadata": {"subagent": "calendar"},
+                "data": {"input": {"title": "Design review"}},
+            }
+            self.started.set()
+            try:
+                await self.release.wait()
+            except asyncio.CancelledError:
+                self.cancelled.set()
+                raise
+
+    async def run() -> None:
+        graph = InFlightWriteGraph()
+        app, store = _app(tmp_path, graph)
+        async with app.run_test(size=(80, 24)) as pilot:
+            app.query_one("#message-input", PromptArea).text = "Create an event"
+            await pilot.press("enter")
+            await asyncio.wait_for(graph.started.wait(), timeout=2)
+            await pilot.pause()
+            assert app._write_in_flight
+            await pilot.press("escape")
+            await asyncio.wait_for(graph.cancelled.wait(), timeout=2)
+            await pilot.pause()
+            assert not app._busy
+            assert any(
+                "outcome is unknown" in item.content
+                and "Check Calendar or Tasks" in item.content
+                for item in app.query(TranscriptMessage)
+            )
+        store.close()
+
+    asyncio.run(run())
+
+
+def test_request_errors_are_logged_but_not_rendered(tmp_path: Path) -> None:
+    async def run() -> None:
+        app, store = _app(tmp_path, FailingGraph())
+        async with app.run_test(size=(80, 24)) as pilot:
+            app.query_one("#message-input", PromptArea).text = "Look up my plans"
+            await pilot.press("enter")
+            assert app._agent_worker is not None
+            await app._agent_worker.wait()
+            error_messages = [
+                item.content
+                for item in app.query(TranscriptMessage)
+                if item.speaker == "Error"
+            ]
+            assert error_messages == [
+                "Daymark couldn't complete that request. Details are in logs."
+            ]
+            rendered = "\n".join(
+                item.content for item in app.query(TranscriptMessage)
+            )
+            assert "client_secret" not in rendered
+            assert "token.json" not in rendered
+            assert "secret-value" not in rendered
+            assert "Traceback" not in rendered
+        store.close()
+
+    asyncio.run(run())
+
+
+def test_startup_agent_loader_runs_as_textual_worker(tmp_path: Path) -> None:
     async def run() -> None:
         settings = Settings(
             database_url=None,
-            conversation_db_path=tmp_path / "conversations.sqlite3",
+            conversation_db_path=tmp_path / "startup.sqlite3",
             mcp_servers={},
             model_name="test",
             model_api_key="not-used",
@@ -78,12 +413,13 @@ def test_tui_mounts_while_agent_loader_runs_in_background(tmp_path: Path) -> Non
             langfuse_enabled=False,
         )
         store = ConversationStore(settings.conversation_db_path)
-        loader_released = asyncio.Event()
-        graph = EmptyGraph()
+        loader_started = asyncio.Event()
+        loader_release = asyncio.Event()
 
         async def load_agent():
-            await loader_released.wait()
-            return graph, None, 2, {}, False
+            loader_started.set()
+            await loader_release.wait()
+            return EmptyGraph(), None, 2, {}, False
 
         app = ChatApp(
             graph=None,
@@ -93,33 +429,52 @@ def test_tui_mounts_while_agent_loader_runs_in_background(tmp_path: Path) -> Non
             store=store,
             monitor=LangfuseMonitor(settings),
         )
-
-        async with app.run_test(size=(100, 34)) as pilot:
-            await pilot.pause()
+        async with app.run_test(size=(80, 24)):
             assert app._loading
-            assert "Connecting database and loading Google Calendar" in app._status_text
-            assert app.query_one("#message-input", Input).disabled
-            loader_released.set()
             assert app._startup_task is not None
-            await app._startup_task
-            assert app.graph is graph
+            await asyncio.wait_for(loader_started.wait(), timeout=2)
+            loader_release.set()
+            await app._startup_task.wait()
+            assert app.graph is not None
             assert app.tool_count == 2
             assert not app._loading
-            assert not app.query_one("#message-input", Input).disabled
         store.close()
 
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("size", [(100, 34), (80, 24)])
-def test_history_and_new_chat_controls_work_in_textual(
-    tmp_path: Path,
-    size: tuple[int, int],
-) -> None:
+@pytest.mark.skipif(
+    os.environ.get("DAYMARK_CAPTURE_SCREENSHOTS") != "1",
+    reason="set DAYMARK_CAPTURE_SCREENSHOTS=1 to write review screenshots",
+)
+@pytest.mark.parametrize("size", [(80, 24), (160, 45)])
+def test_capture_requested_visual_states(tmp_path: Path, size) -> None:
     async def run() -> None:
+        output_dir = Path(".impeccable/review/daymark")
+        output_dir.mkdir(parents=True, exist_ok=True)
+        states = (
+            "startup",
+            "idle",
+            "running-two-specialists",
+            "approval",
+            "error",
+            "expanded-output",
+        )
+        for state in states:
+            (output_dir / f"{state}-{size[0]}x{size[1]}.svg").unlink(
+                missing_ok=True
+            )
+
+        def capture(app: ChatApp, state: str) -> None:
+            columns, rows = size
+            app.save_screenshot(
+                filename=f"{state}-{columns}x{rows}.svg",
+                path=str(output_dir),
+            )
+
         settings = Settings(
             database_url=None,
-            conversation_db_path=tmp_path / "conversations.sqlite3",
+            conversation_db_path=tmp_path / "startup.sqlite3",
             mcp_servers={},
             model_name="test",
             model_api_key="not-used",
@@ -127,150 +482,69 @@ def test_history_and_new_chat_controls_work_in_textual(
             langfuse_enabled=False,
         )
         store = ConversationStore(settings.conversation_db_path)
+        loader_started = asyncio.Event()
+        loader_release = asyncio.Event()
+
+        async def load_agent():
+            loader_started.set()
+            await loader_release.wait()
+            return EmptyGraph(), None, 2, {}, False
+
         app = ChatApp(
-            graph=EmptyGraph(),
+            graph=None,
             mcp_client=None,
             tool_count=0,
+            agent_loader=load_agent,
             store=store,
             monitor=LangfuseMonitor(settings),
         )
-
         async with app.run_test(size=size) as pilot:
+            await asyncio.wait_for(loader_started.wait(), timeout=2)
             await pilot.pause()
-            await pilot.click("#history")
-            assert app.query_one("#sidebar", Vertical).display
-            await pilot.click("#new-chat")
+            capture(app, "startup")
+            loader_release.set()
+            assert app._startup_task is not None
+            await app._startup_task.wait()
             await pilot.pause()
-            assert len(store.list_conversations()) == 2
+            capture(app, "idle")
+
+            graph = TwoSpecialistGraph()
+            app.graph = graph
+            app.query_one("#message-input", PromptArea).text = "Check this week"
+            await pilot.press("enter")
+            await asyncio.wait_for(graph.started.wait(), timeout=2)
+            await pilot.pause()
+            capture(app, "running-two-specialists")
+            graph.release.set()
+            assert app._agent_worker is not None
+            await app._agent_worker.wait()
+            await pilot.press("ctrl+o")
+            await pilot.pause()
+            capture(app, "expanded-output")
         store.close()
 
-    asyncio.run(run())
-
-
-def test_agent_activity_shows_coordinator_dispatch_and_specialist_results(
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    async def run() -> None:
-        settings = Settings(
-            database_url=None,
-            conversation_db_path=tmp_path / "conversations.sqlite3",
-            mcp_servers={},
-            model_name="test",
-            model_api_key="not-used",
-            model_base_url=None,
-            langfuse_enabled=False,
+        (tmp_path / "approval").mkdir()
+        approval_app, approval_store = _app(
+            tmp_path / "approval", PendingApprovalGraph()
         )
-        store = ConversationStore(settings.conversation_db_path)
-        app = ChatApp(
-            graph=EmptyGraph(),
-            mcp_client=None,
-            tool_count=0,
-            store=store,
-            monitor=LangfuseMonitor(settings),
-        )
+        async with approval_app.run_test(size=size):
+            capture(approval_app, "approval")
+        approval_store.close()
 
-        async with app.run_test(size=(100, 34)) as pilot:
+        (tmp_path / "error").mkdir()
+        error_app, error_store = _app(tmp_path / "error", FailingGraph())
+        async with error_app.run_test(size=size) as pilot:
+            error_app.query_one("#message-input", PromptArea).text = "Check my plans"
+            await pilot.press("enter")
+            assert error_app._agent_worker is not None
+            await error_app._agent_worker.wait()
             await pilot.pause()
-            caplog.set_level("INFO", logger="tui_ai_agent.activity")
-            app._record_graph_event(
-                {
-                    "event": "on_tool_start",
-                    "name": "calendar_agent",
-                    "metadata": {"agent": "coordinator"},
-                    "data": {"input": {"date": "Tuesday"}},
-                }
-            )
-            app._record_graph_event(
-                {
-                    "event": "on_tool_end",
-                    "name": "google_calendar__list_events",
-                    "metadata": {"subagent": "calendar"},
-                    "data": {"output": "Found one event for Tuesday."},
-                }
-            )
-            app._record_graph_event(
-                {
-                    "event": "on_tool_start",
-                    "name": "tasks_agent",
-                    "metadata": {"agent": "coordinator"},
-                    "data": {"input": {"query": "Car service"}},
-                }
-            )
-            app._record_graph_event(
-                {
-                    "event": "on_tool_end",
-                    "name": "tasks_agent",
-                    "metadata": {"agent": "coordinator"},
-                    "data": {"output": "Car service task is due today."},
-                }
-            )
-            activity = [
-                record.getMessage()
-                for record in caplog.records
-                if record.name == "tui_ai_agent.activity"
-            ]
-            assert activity == [
-                "agent=coordinator status=running step=Dispatching Calendar",
-                "agent=calendar status=running step=Specialist started",
-                "agent=calendar status=running step=Completed Calendar / list events",
-                "agent=coordinator status=running step=Dispatching Tasks",
-                "agent=tasks status=running step=Specialist started",
-                "agent=tasks status=done step=Specialist returned",
-                "agent=coordinator status=running step=Collected Tasks result",
-            ]
-            assert app._agent_status == {
-                "coordinator": "RUNNING",
-                "calendar": "RUNNING",
-                "tasks": "DONE",
-            }
-            assert app._agent_activity["calendar"][-1] == (
-                "RUNNING",
-                "Completed Calendar / list events",
-                "Found one event for Tuesday.",
-            )
-            assert app.query_one("#agent-activity", TabbedContent).active == "coordinator-tab"
-            app.query_one("#agent-activity", TabbedContent).active = "calendar-tab"
-            await pilot.pause()
-            assert app.query_one("#agent-activity", TabbedContent).active == "calendar-tab"
-        store.close()
+            capture(error_app, "error")
+        error_store.close()
 
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize(("button_id", "expected"), [("approve", True), ("reject", False)])
-def test_approval_buttons_resume_the_interrupted_agent(
-    tmp_path: Path,
-    button_id: str,
-    expected: bool,
-) -> None:
-    async def run() -> None:
-        settings = Settings(
-            database_url=None,
-            conversation_db_path=tmp_path / "conversations.sqlite3",
-            mcp_servers={},
-            model_name="test",
-            model_api_key="not-used",
-            model_base_url=None,
-            langfuse_enabled=False,
-        )
-        store = ConversationStore(settings.conversation_db_path)
-        graph = PendingApprovalGraph()
-        app = ChatApp(
-            graph=graph,
-            mcp_client=None,
-            tool_count=1,
-            store=store,
-            monitor=LangfuseMonitor(settings),
-        )
-
-        async with app.run_test(size=(100, 34)) as pilot:
-            await pilot.pause()
-            assert app.query_one("#approval-panel", Vertical).display
-            await pilot.click(f"#{button_id}")
-            await pilot.pause()
-            assert graph.approved is expected
-            assert not app.query_one("#approval-panel", Vertical).display
-        store.close()
+        files = {path.name for path in output_dir.glob(f"*-{size[0]}x{size[1]}.svg")}
+        assert files == {
+            f"{state}-{size[0]}x{size[1]}.svg" for state in states
+        }
 
     asyncio.run(run())

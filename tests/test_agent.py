@@ -1,4 +1,7 @@
 import asyncio
+import os
+import subprocess
+import sys
 
 import pytest
 from langchain.agents import create_agent
@@ -11,6 +14,7 @@ from langgraph.types import Command
 from tui_ai_agent.agent import (
     SYSTEM_PROMPT,
     _approval_guard,
+    _mcp_connections_with_file_logs,
     _subagent_tool,
     is_write_tool,
     load_mcp_tools,
@@ -69,8 +73,75 @@ def test_mcp_tool_loading_keeps_available_servers_when_one_fails() -> None:
 
     assert tools == []
     assert "google_tasks" in failures
-    assert "No cached token" in failures["google_tasks"]
+    assert "Connection failed" in failures["google_tasks"]
+    assert "No cached token" not in failures["google_tasks"]
     assert "README.md" in failures["google_tasks"]
+
+
+def test_stdio_servers_get_separate_stderr_log_wrappers(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr("tui_ai_agent.agent.Path.home", lambda: tmp_path)
+    connections = {
+        "google_calendar": {
+            "transport": "stdio",
+            "command": "npx",
+            "args": ["-y", "calendar-server"],
+            "env": {"TOKEN": "must-stay-in-env"},
+        },
+        "google_tasks": {
+            "transport": "stdio",
+            "command": "node",
+            "args": ["tasks.js"],
+        },
+        "remote": {"transport": "sse", "url": "https://example.test/mcp"},
+    }
+
+    logged = _mcp_connections_with_file_logs(connections)
+
+    assert logged["google_calendar"]["command"] == "bash"
+    assert logged["google_calendar"]["args"] == [
+        "-c",
+        'exec "$0" "$@" 2>>"$HOME/.daymark/logs/google_calendar.log"',
+        "npx",
+        "-y",
+        "calendar-server",
+    ]
+    assert logged["google_calendar"]["env"] == {"TOKEN": "must-stay-in-env"}
+    assert logged["google_tasks"]["args"][1].endswith("google_tasks.log\"")
+    assert logged["remote"] == connections["remote"]
+    assert (tmp_path / ".daymark" / "logs").is_dir()
+
+
+def test_stdio_wrapper_keeps_protocol_stdout_and_captures_stderr(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    monkeypatch.setattr("tui_ai_agent.agent.Path.home", lambda: tmp_path)
+    logged = _mcp_connections_with_file_logs(
+        {
+            "google_calendar": {
+                "transport": "stdio",
+                "command": sys.executable,
+                "args": [
+                    "-c",
+                    "import sys; print('protocol'); print('diagnostic', file=sys.stderr)",
+                ],
+            }
+        }
+    )["google_calendar"]
+
+    completed = subprocess.run(
+        [logged["command"], *logged["args"]],
+        capture_output=True,
+        check=True,
+        env={**os.environ, "HOME": str(tmp_path)},
+        text=True,
+    )
+
+    assert completed.stdout == "protocol\n"
+    assert completed.stderr == ""
+    assert (
+        tmp_path / ".daymark" / "logs" / "google_calendar.log"
+    ).read_text(encoding="utf-8") == "diagnostic\n"
 
 
 def test_mcp_servers_load_concurrently() -> None:
