@@ -1,7 +1,10 @@
 .env
 .venv*
 .data/
-client_secret_*.json
+client_secret*.json
+token*.json
+token*.pickle
+token*.pkl
 __pycache__/
 .pytest_cache/
 .github/skills/

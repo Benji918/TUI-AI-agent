@@ -1,46 +1,211 @@
 from __future__ import annotations
 
-import json
-import logging
 import asyncio
-from datetime import datetime
+import logging
+import re
+import time
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Any
 
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.types import Command
-from rich.console import Group
-from rich.markdown import Markdown
-from rich.text import Text
 from textual.app import App, ComposeResult
-from textual.containers import Horizontal, Vertical
-from textual.widgets import (
-    Button,
-    Footer,
-    Header,
-    Input,
-    Label,
-    ListItem,
-    ListView,
-    RichLog,
-    Static,
-    TabbedContent,
-    TabPane,
-)
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.message import Message
+from textual.widgets import Markdown, Static, TextArea
 
+from tui_ai_agent.agent import is_write_tool
 from tui_ai_agent.observability import LangfuseMonitor
 from tui_ai_agent.storage import ConversationStore
 
 
+_LOG = logging.getLogger("tui_ai_agent.ui")
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
+_HORIZONTAL_RULE = re.compile(r"(?m)^\s*(?:-{3,}|_{3,}|\*{3,})\s*$")
+
+
+class PromptSubmitted(Message):
+    def __init__(self, value: str) -> None:
+        super().__init__()
+        self.value = value
+
+
+class ApprovalChoice(Message):
+    def __init__(self, approved: bool) -> None:
+        super().__init__()
+        self.approved = approved
+
+
+class ShortcutsRequested(Message):
+    pass
+
+
+class PromptArea(TextArea):
+    async def _on_key(self, event: Any) -> None:
+        app = self.app
+        if getattr(app, "_pending_approval", None) is not None:
+            if event.key in {"1", "2"}:
+                event.stop()
+                event.prevent_default()
+                self.post_message(ApprovalChoice(approved=event.key == "1"))
+                return
+
+        if event.key == "enter":
+            event.stop()
+            event.prevent_default()
+            self.post_message(PromptSubmitted(self.text))
+            return
+        if event.key == "shift+enter":
+            event.stop()
+            event.prevent_default()
+            self.insert("\n")
+            return
+        if event.character == "?" and not self.text.strip():
+            event.stop()
+            event.prevent_default()
+            self.post_message(ShortcutsRequested())
+            return
+
+        await super()._on_key(event)
+
+
+class TranscriptMessage(Vertical):
+    def __init__(self, speaker: str, content: str, *, streaming: bool = False) -> None:
+        super().__init__(classes=f"transcript-message {speaker.lower()}")
+        self.speaker = speaker
+        self.content = content
+        self.streaming = streaming
+
+    def compose(self) -> ComposeResult:
+        marker = {"Daymark": "⏺", "You": ">", "Error": "!"}.get(self.speaker, "⏺")
+        marker_class = {
+            "Daymark": "assistant-marker",
+            "You": "user-marker",
+            "Error": "error-marker",
+        }.get(self.speaker, "assistant-marker")
+        with Horizontal(classes="message-row"):
+            yield Static(marker, classes=marker_class)
+            if self.speaker == "You":
+                yield Static(self.content, classes="user-content", markup=False)
+            else:
+                yield Markdown(
+                    self.content,
+                    open_links=False,
+                    classes="message-content",
+                )
+
+    async def update_content(self, content: str) -> None:
+        self.content = content
+        transcript = self.app.query_one("#transcript", VerticalScroll)
+        follow_tail = transcript.is_vertical_scroll_end
+        if self.speaker == "You":
+            self.query_one(".user-content", Static).update(content)
+        else:
+            await self.query_one(".message-content", Markdown).update(content)
+        if follow_tail:
+            transcript.scroll_end(animate=False)
+
+
+class ToolBlock(Vertical):
+    def __init__(self, number: int, service: str, summary: str) -> None:
+        super().__init__(id=f"tool-{number}", classes="tool-block")
+        self.service = service
+        self.summary = summary
+        self.started_at = time.monotonic()
+        self.steps: list[str] = []
+        self.tool_uses = 0
+        self.status = "running"
+        self.expanded = False
+
+    def compose(self) -> ComposeResult:
+        with Horizontal(classes="tool-heading"):
+            yield Static("⏺", id="marker", classes="tool-marker running")
+            yield Static(
+                f"{self.service}({self.summary})",
+                id="title",
+                classes="tool-title",
+                markup=False,
+            )
+        yield Static("", id="result", classes="tool-result", markup=False)
+
+    def add_step(self, text: str) -> int:
+        self.steps.append(text)
+        self.tool_uses += 1
+        self.refresh_result()
+        return len(self.steps) - 1
+
+    def update_step(self, index: int, text: str) -> None:
+        if 0 <= index < len(self.steps):
+            self.steps[index] = text
+            self.refresh_result()
+
+    def finish(self, *, success: bool) -> None:
+        self.status = "success" if success else "failure"
+        self.refresh_result()
+
+    def set_expanded(self, expanded: bool) -> None:
+        self.expanded = expanded
+        self.refresh_result()
+
+    def refresh_result(self) -> None:
+        marker = self.query_one("#marker", Static)
+        marker.remove_class("running", "success", "failure")
+        marker.add_class(self.status)
+        result = self.query_one("#result", Static)
+        transcript = self.app.query_one("#transcript", VerticalScroll)
+        follow_tail = transcript.is_vertical_scroll_end
+
+        if self.status == "running":
+            steps = self.steps if self.expanded else self.steps[-3:]
+            lines = [f"  ⎿  {step}" for step in steps]
+            remaining = max(self.tool_uses - len(steps), 0)
+            if remaining:
+                lines.append(f"     +{remaining} more tool uses (ctrl+o to expand)")
+            if not lines:
+                lines.append("  ⎿  Working…")
+            result.update("\n".join(lines))
+            if follow_tail:
+                transcript.scroll_end(animate=False)
+            return
+
+        if not self.expanded:
+            elapsed = max(time.monotonic() - self.started_at, 0)
+            units = "tool use" if self.tool_uses == 1 else "tool uses"
+            elapsed_text = f"{elapsed:.1f}s"
+            if self.status == "success":
+                result.update(f"  ⎿  Done ({self.tool_uses} {units} · {elapsed_text})")
+            else:
+                result.update(f"  ⎿  Couldn't complete that step. Details in logs.")
+            if follow_tail:
+                transcript.scroll_end(animate=False)
+            return
+
+        lines = [f"  ⎿  {step}" for step in self.steps]
+        if not lines:
+            lines.append("  ⎿  No additional steps.")
+        result.update("\n".join(lines))
+        if follow_tail:
+            transcript.scroll_end(animate=False)
+
+
+@dataclass
+class _ToolRun:
+    block: ToolBlock
+    delegated: bool = False
+    nested: bool = False
+    step_index: int | None = None
+
+
 class ChatApp(App[None]):
     TITLE = "Daymark"
-    SUB_TITLE = "Your calendar & task assistant"
-
     CSS_PATH = "styles.tcss"
-    VERTICAL_BREAKPOINTS = [(0, "-compact"), (29, "-standard")]
     BINDINGS = [
         ("ctrl+n", "new_chat", "New chat"),
         ("ctrl+h", "toggle_history", "History"),
+        ("ctrl+o", "toggle_details", "Expand activity"),
+        ("escape", "interrupt", "Interrupt"),
         ("ctrl+q", "quit", "Quit"),
     ]
 
@@ -52,7 +217,8 @@ class ChatApp(App[None]):
         tool_count: int,
         agent_loader: Callable[
             [], Awaitable[tuple[Any, Any, int, dict[str, str], bool]]
-        ] | None = None,
+        ]
+        | None = None,
         web_search_enabled: bool = False,
         mcp_failures: dict[str, str] | None = None,
         activity_logger: logging.Logger | None = None,
@@ -65,153 +231,217 @@ class ChatApp(App[None]):
         self.tool_count = tool_count
         self.agent_loader = agent_loader
         self._loading = agent_loader is not None
-        self._startup_error: str | None = None
-        self._startup_task: asyncio.Task[None] | None = None
+        self._startup_failed = False
+        self._startup_task: Any | None = None
+        self._status_timer: Any | None = None
         self.web_search_enabled = web_search_enabled
         self.mcp_failures = mcp_failures or {}
         self.store = store
         self.monitor = monitor
-        self.activity_logger = activity_logger or logging.getLogger("tui_ai_agent.activity")
+        self.activity_logger = activity_logger or logging.getLogger(
+            "tui_ai_agent.activity"
+        )
         self.thread_id = store.ensure_conversation()
         self._history_ids: list[str] = []
         self._pending_approval: dict[str, Any] | None = None
         self._busy = False
-        self._status_text = ""
-        self._agent_status: dict[str, str] = {
-            "coordinator": "IDLE",
-            "calendar": "IDLE",
-            "tasks": "IDLE",
-        }
-        self._agent_activity: dict[str, list[tuple[str, str, str]]] = {
-            "coordinator": [],
-            "calendar": [],
-            "tasks": [],
-        }
+        self._request_started = 0.0
+        self._request_revision = 0
+        self._agent_worker: Any | None = None
+        self._write_in_flight = False
+        self._approval_in_progress = False
+        self._streaming_message: TranscriptMessage | None = None
+        self._streaming_text = ""
+        self._tool_counter = 0
+        self._tool_runs: dict[str, _ToolRun] = {}
+        self._delegations: dict[str, ToolBlock] = {}
+        self._write_runs: set[str] = set()
+        self._tool_blocks: list[ToolBlock] = []
+        self._activity_expanded = False
 
     def compose(self) -> ComposeResult:
-        yield Header()
-        with Horizontal(id="app-layout"):
-            with Vertical(id="sidebar"):
-                yield Label("CONVERSATIONS", id="history-heading")
-                yield ListView(id="history-list")
-            with Vertical(id="chat-area"):
-                yield Static("", id="status-line")
-                with TabbedContent(initial="coordinator-tab", id="agent-activity"):
-                    with TabPane("Coordinator", id="coordinator-tab"):
-                        yield Static("IDLE", id="coordinator-status")
-                        yield RichLog(id="activity-coordinator", wrap=True, markup=False)
-                    with TabPane("Calendar", id="calendar-tab"):
-                        yield Static("IDLE", id="calendar-status")
-                        yield RichLog(id="activity-calendar", wrap=True, markup=False)
-                    with TabPane("Tasks", id="tasks-tab"):
-                        yield Static("IDLE", id="tasks-status")
-                        yield RichLog(id="activity-tasks", wrap=True, markup=False)
-                yield RichLog(id="transcript", wrap=True, markup=False, auto_scroll=True)
-                with Vertical(id="approval-panel"):
-                    yield Label("Approval required", id="approval-heading")
-                    yield Static("", id="approval-details")
-                    with Horizontal(id="approval-actions"):
-                        yield Button("Approve", id="approve", variant="success")
-                        yield Button("Reject", id="reject", variant="error")
-                with Horizontal(id="composer"):
-                    yield Input(placeholder="Ask about your plans or tasks...", id="message-input")
-                    yield Button("Send", id="send", variant="primary")
-                with Horizontal(id="toolbar"):
-                    yield Button("History", id="history")
-                    yield Button("New chat", id="new-chat")
-                    yield Static("Enter to send | Ctrl+H history | Ctrl+N new chat", id="hint")
-        yield Footer()
+        with Vertical(id="app-shell"):
+            with Vertical(id="content"):
+                with Vertical(id="welcome"):
+                    yield Static("✦ Daymark", id="welcome-title", markup=False)
+                    yield Static(
+                        "Your calendar & task assistant",
+                        id="welcome-description",
+                        markup=False,
+                    )
+                    with Horizontal(id="service-status"):
+                        yield Static("Calendar", classes="service-label")
+                        yield Static("●", id="calendar-status", classes="service-dot")
+                        yield Static("·", classes="service-separator")
+                        yield Static("Tasks", classes="service-label")
+                        yield Static("●", id="tasks-status", classes="service-dot")
+                        yield Static("·", classes="service-separator")
+                        yield Static("Web search", classes="service-label")
+                        yield Static("●", id="web-status", classes="service-dot")
+                yield VerticalScroll(id="transcript")
+                yield Static("", id="working-status", markup=False)
+                with Vertical(id="approval-prompt"):
+                    yield Static("Approval needed", id="approval-title")
+                    yield Static("", id="approval-details", markup=False)
+                    yield Static(
+                        "1. Yes    2. No, tell Daymark what to do differently",
+                        id="approval-options",
+                        markup=False,
+                    )
+                yield PromptArea(
+                    "",
+                    id="message-input",
+                    placeholder="Ask about your plans or tasks…",
+                    soft_wrap=True,
+                    show_line_numbers=False,
+                    highlight_cursor_line=False,
+                )
+                yield Static(
+                    "? for shortcuts",
+                    id="hint",
+                    markup=False,
+                )
 
     async def on_mount(self) -> None:
-        self.query_one("#approval-panel", Vertical).display = False
-        self.query_one("#sidebar", Vertical).display = False
-        self._update_status()
+        self.query_one("#approval-prompt", Vertical).display = False
+        self._update_service_status()
+        self._update_working_status()
+        self._status_timer = self.set_interval(0.5, self._update_working_status)
         await self._refresh_history()
         if self.graph is None:
-            self._add_message("Daymark", "Connecting to Calendar and Tasks services...")
             if self.agent_loader is not None:
-                self._startup_task = asyncio.create_task(self._initialize_agent())
+                await self._add_message(
+                    "Daymark", "Connecting to Calendar and Tasks…"
+                )
+                self._startup_task = self.run_worker(
+                    self._initialize_agent(),
+                    name="daymark-startup",
+                    group="startup",
+                    exit_on_error=False,
+                )
+            else:
+                await self._add_message(
+                    "Daymark", "Hi! I can help organize plans, events, and tasks."
+                )
         else:
             await self._load_conversation()
-        self._set_busy(False)
+        self.query_one("#message-input", PromptArea).focus()
 
     async def on_unmount(self) -> None:
-        if self._startup_task and not self._startup_task.done():
+        self._request_revision += 1
+        if self._status_timer is not None:
+            self._status_timer.stop()
+        if self._startup_task is not None and self._startup_task.is_running:
             self._startup_task.cancel()
-            await asyncio.gather(self._startup_task, return_exceptions=True)
+        if self._agent_worker is not None and self._agent_worker.is_running:
+            self._agent_worker.cancel()
 
     async def _initialize_agent(self) -> None:
         loader = self.agent_loader
         if loader is None:
             return
-        self._record_activity("coordinator", "RUNNING", "Loading MCP tools")
         try:
-            result = await loader()
             (
                 self.graph,
                 self.mcp_client,
                 self.tool_count,
                 self.mcp_failures,
                 self.web_search_enabled,
-            ) = result
+            ) = await loader()
             self._loading = False
-            self._update_status()
+            self._update_service_status()
             await self._load_conversation()
-            self._record_activity("coordinator", "DONE", "Agent ready")
-            for server, details in self.mcp_failures.items():
-                self._add_message("Error", f"{server} MCP unavailable: {details}")
+            for server_name in self.mcp_failures:
+                await self._add_message(
+                    "Error", self._service_failure_message(server_name)
+                )
         except asyncio.CancelledError:
             raise
-        except Exception as error:
+        except Exception:
+            _LOG.exception("Daymark agent startup failed")
             self._loading = False
-            self._startup_error = str(error)
-            self._update_status()
-            self._record_activity("coordinator", "FAILED", "Agent startup failed")
-            self._add_message("Error", f"Agent startup failed: {error}")
-        finally:
-            self._set_busy(False)
+            self._startup_failed = True
+            self._update_service_status()
+            await self._add_message(
+                "Error", "Daymark couldn't connect. Details are in logs."
+            )
 
-    def _update_status(self) -> None:
+    def _update_service_status(self) -> None:
+        for service, widget_id in (
+            ("google_calendar", "calendar-status"),
+            ("google_tasks", "tasks-status"),
+        ):
+            widget = self.query_one(f"#{widget_id}", Static)
+            widget.remove_class("connecting", "connected", "unavailable")
+            if self._loading:
+                widget.update("◌")
+                widget.add_class("connecting")
+            elif service in self.mcp_failures or self._startup_failed:
+                widget.update("○")
+                widget.add_class("unavailable")
+            elif self.tool_count:
+                widget.update("●")
+                widget.add_class("connected")
+            else:
+                widget.update("○")
+                widget.add_class("inactive")
+
+        web = self.query_one("#web-status", Static)
+        web.remove_class("connecting", "connected", "unavailable")
         if self._loading:
-            tools = "Connecting database and loading Google Calendar and Tasks tools..."
-        elif self._startup_error:
-            tools = "Agent startup failed"
-        elif self.tool_count:
-            tools = f"{self.tool_count} Google MCP tools connected"
+            web.update("◌")
+            web.add_class("connecting")
+        elif self.web_search_enabled:
+            web.update("●")
+            web.add_class("connected")
         else:
-            tools = "No Google MCP tools connected"
-        if self.mcp_failures:
-            tools += f" | {len(self.mcp_failures)} MCP server(s) unavailable"
-        search = "Tavily search on" if self.web_search_enabled else "Tavily search off"
-        monitoring = "Langfuse on" if self.monitor.enabled else "Langfuse off"
-        self._status_text = f"{tools}  |  {search}  |  {monitoring}"
-        activity = "  |  Agent run active" if self._busy else ""
-        self.query_one("#status-line", Static).update(f"{self._status_text}{activity}")
+            web.update("○")
+            web.add_class("inactive")
+
+    def _update_working_status(self) -> None:
+        status = self.query_one("#working-status", Static)
+        if not self._busy:
+            status.update("")
+            return
+        elapsed = max(time.monotonic() - self._request_started, 0)
+        verb = "Writing" if self._write_in_flight else "Thinking"
+        status.update(f"✻ {verb}… ({elapsed:.0f}s · esc to interrupt)")
 
     async def _refresh_history(self) -> None:
-        history = self.query_one("#history-list", ListView)
-        await history.clear()
         conversations = self.store.list_conversations()
         self._history_ids = [item.thread_id for item in conversations]
-        for conversation in conversations:
-            await history.append(ListItem(Label(conversation.title)))
 
     async def _load_conversation(self) -> None:
-        transcript = self.query_one("#transcript", RichLog)
-        transcript.clear()
-        self._clear_agent_activity()
+        transcript = self.query_one("#transcript", VerticalScroll)
+        await transcript.remove_children()
+        self._tool_blocks.clear()
+        self._tool_runs.clear()
+        self._delegations.clear()
         self._pending_approval = None
         self._show_approval(None)
-        self._add_message("Daymark", "Hi! I can help organize plans, events, and tasks.")
         if self.graph is None:
+            await self._add_message(
+                "Daymark", "Hi! I can help organize plans, events, and tasks."
+            )
             return
 
-        snapshot = await self.graph.aget_state(self._graph_config())
+        try:
+            snapshot = await self.graph.aget_state(self._graph_config())
+        except Exception:
+            _LOG.exception("Unable to load Daymark conversation")
+            await self._add_message(
+                "Error", "Daymark couldn't load this conversation. Details are in logs."
+            )
+            return
+
         messages = snapshot.values.get("messages", [])
         if messages:
-            transcript.clear()
             for message in messages:
-                self._render_message(message)
+                await self._render_message(message)
+        else:
+            await self._add_message(
+                "Daymark", "Hi! I can help organize plans, events, and tasks."
+            )
         pending = self._pending_from_snapshot(snapshot)
         if pending is not None:
             self._pending_approval = pending
@@ -235,129 +465,256 @@ class ChatApp(App[None]):
                     return details
         return None
 
-    def _add_message(self, speaker: str, content: str) -> None:
-        styles = {
-            "You": "bold #8fc89f",
-            "Daymark": "bold #8db4dc",
-            "Error": "bold #e18b82",
-        }
-        header = Text(speaker.upper(), style=styles.get(speaker, "bold"))
-        header.append(f"  {datetime.now().strftime('%H:%M')}", style="#7e898e")
-        body = Markdown(content) if speaker == "Daymark" else Text(content)
-        self.query_one("#transcript", RichLog).write(Group(header, body, Text("")))
+    async def _append_widget(self, widget: Any) -> None:
+        transcript = self.query_one("#transcript", VerticalScroll)
+        follow_tail = transcript.is_vertical_scroll_end
+        await transcript.mount(widget)
+        if follow_tail:
+            transcript.scroll_end(animate=False)
 
-    def _render_message(self, message: Any) -> None:
+    async def _add_message(
+        self,
+        speaker: str,
+        content: str,
+        *,
+        streaming: bool = False,
+    ) -> TranscriptMessage:
+        message = TranscriptMessage(
+            speaker,
+            self._clean_display_text(content),
+            streaming=streaming,
+        )
+        await self._append_widget(message)
+        return message
+
+    async def _render_message(self, message: Any) -> None:
         if isinstance(message, HumanMessage):
-            self._add_message("You", self._message_text(message.content))
+            await self._add_message("You", self._message_text(message.content))
         elif isinstance(message, AIMessage) and message.content:
-            self._add_message("Daymark", self._message_text(message.content))
+            await self._add_message("Daymark", self._message_text(message.content))
+
+    @staticmethod
+    def _clean_display_text(text: str) -> str:
+        cleaned = _CONTROL_CHARS.sub("", _ANSI_ESCAPE.sub("", text))
+        return _HORIZONTAL_RULE.sub("", cleaned)
 
     @staticmethod
     def _message_text(content: Any) -> str:
         if isinstance(content, str):
             return content
-        return json.dumps(content, ensure_ascii=False, default=str)
-
-    def _clear_agent_activity(self) -> None:
-        for agent in self._agent_activity:
-            self._agent_activity[agent].clear()
-            self._agent_status[agent] = "IDLE"
-            self.query_one(f"#{agent}-status", Static).update("IDLE")
-            self.query_one(f"#activity-{agent}", RichLog).clear()
+        if isinstance(content, list):
+            text = []
+            for item in content:
+                if isinstance(item, str):
+                    text.append(item)
+                elif isinstance(item, dict) and isinstance(item.get("text"), str):
+                    text.append(item["text"])
+                elif isinstance(getattr(item, "text", None), str):
+                    text.append(item.text)
+            return "\n".join(text)
+        if content is None:
+            return ""
+        if isinstance(content, dict):
+            return str(content.get("text", "Daymark returned a structured response."))
+        return str(content)
 
     @staticmethod
-    def _tool_label(name: str) -> str:
-        if name == "calendar_agent":
-            return "Calendar specialist"
-        if name == "tasks_agent":
-            return "Tasks specialist"
-        return (
-            name.replace("google_calendar", "Calendar")
-            .replace("google_tasks", "Tasks")
-            .replace("__", " / ")
-            .replace("_", " ")
-        )
+    def _service_failure_message(server_name: str) -> str:
+        normalized = server_name.lower()
+        if "calendar" in normalized:
+            return "Calendar couldn't connect. Details are in logs."
+        if "task" in normalized:
+            return "Tasks couldn't connect. Details are in logs."
+        return "A connected service couldn't start. Details are in logs."
 
-    def _record_activity(
-        self,
-        agent: str,
-        status: str,
-        step: str,
-        summary: str = "",
-    ) -> None:
-        colors = {
-            "IDLE": "#8a9498",
-            "RUNNING": "#8fc89f",
-            "DONE": "#8db4dc",
-            "FAILED": "#e18b82",
-            "APPROVAL": "#e2bd73",
-        }
-        summary = " ".join(summary.replace("**", "").replace("`", "").split())[:120]
-        self._agent_status[agent] = status
-        self._agent_activity[agent].append((status, step, summary))
-        self.query_one(f"#{agent}-status", Static).update(
-            Text(status, style=f"bold {colors.get(status, '#d4d9d9')}")
-        )
-        row = Text(datetime.now().strftime("%H:%M:%S"), style="#7e898e")
-        row.append(f"  {status:<8}", style=f"bold {colors.get(status, '#d4d9d9')}")
-        row.append(f" {step}", style="#d5dcdd")
-        if summary:
-            row.append(f"  {summary}", style="#a5afb2")
-        self.query_one(f"#activity-{agent}", RichLog).write(row)
-        self.activity_logger.info("agent=%s status=%s step=%s", agent, status.lower(), step)
+    @staticmethod
+    def _service_for_tool(name: str, metadata: dict[str, Any] | None = None) -> str:
+        subagent = (metadata or {}).get("subagent")
+        if subagent == "calendar" or "calendar" in name.lower():
+            return "Calendar"
+        if subagent == "tasks" or "tasks" in name.lower() or "task" in name.lower():
+            return "Tasks"
+        if "tavily" in name.lower() or "search" in name.lower():
+            return "Web search"
+        return "Daymark"
 
-    def _record_graph_event(self, event: dict[str, Any]) -> None:
+    @staticmethod
+    def _format_tool_activity(name: str, service: str) -> str:
+        normalized = name.lower().replace("__", "_").replace("-", "_")
+        if "search" in normalized or "tavily" in normalized:
+            return "Searching the web"
+        if service == "Calendar":
+            if any(word in normalized for word in ("create", "insert", "add")):
+                return "Preparing a calendar event"
+            if any(word in normalized for word in ("update", "edit", "move")):
+                return "Updating a calendar event"
+            if any(word in normalized for word in ("delete", "remove")):
+                return "Removing a calendar event"
+            return "Checking calendar events"
+        if service == "Tasks":
+            if any(word in normalized for word in ("create", "insert", "add")):
+                return "Preparing a task"
+            if any(word in normalized for word in ("update", "edit", "move")):
+                return "Updating a task"
+            if any(word in normalized for word in ("delete", "remove")):
+                return "Removing a task"
+            return "Checking tasks"
+        return "Using a connected service"
+
+    @staticmethod
+    def _format_tool_result(name: str, service: str, *, failed: bool = False) -> str:
+        if failed:
+            if service == "Calendar":
+                return "Calendar couldn't complete that step. Details are in logs."
+            if service == "Tasks":
+                return "Tasks couldn't complete that step. Details are in logs."
+            return "That step couldn't be completed. Details are in logs."
+        normalized = name.lower()
+        if "search" in normalized or "tavily" in normalized:
+            return "Search results received."
+        if service == "Calendar":
+            return "Calendar result received."
+        if service == "Tasks":
+            return "Task result received."
+        return "Step completed."
+
+    def _new_tool_block(self, service: str, summary: str) -> ToolBlock:
+        self._tool_counter += 1
+        block = ToolBlock(self._tool_counter, service, summary)
+        self._tool_blocks.append(block)
+        return block
+
+    async def _record_graph_event(self, event: dict[str, Any]) -> None:
         event_type = event.get("event", "")
+        if event_type == "on_chat_model_stream":
+            await self._stream_assistant_chunk(event)
+            return
         if event_type not in {"on_tool_start", "on_tool_end", "on_tool_error"}:
             return
+
         name = str(event.get("name", "tool"))
+        run_id = str(event.get("run_id", ""))
+        parent_ids = [str(parent) for parent in event.get("parent_ids", ())]
         metadata = event.get("metadata") or {}
         data = event.get("data") or {}
-        specialist = {"calendar_agent": "calendar", "tasks_agent": "tasks"}.get(name)
-        if specialist:
-            label = "Calendar" if specialist == "calendar" else "Tasks"
+        service = self._service_for_tool(name, metadata)
+
+        if name in {"calendar_agent", "tasks_agent"}:
             if event_type == "on_tool_start":
-                self._record_activity("coordinator", "RUNNING", f"Dispatching {label}")
-                self._record_activity(specialist, "RUNNING", "Specialist started")
-            elif event_type == "on_tool_end":
-                summary = self._message_text(data.get("output", ""))
-                self._record_activity(specialist, "DONE", "Specialist returned", summary)
-                self._record_activity("coordinator", "RUNNING", f"Collected {label} result")
+                service = "Calendar" if name == "calendar_agent" else "Tasks"
+                tool_input = data.get("input") or {}
+                query = (
+                    tool_input.get("query", "")
+                    if isinstance(tool_input, dict)
+                    else str(tool_input)
+                )
+                summary = self._clean_display_text(str(query)).strip()
+                summary = " ".join(summary.split())[:72] or (
+                    "Calendar request" if service == "Calendar" else "Task request"
+                )
+                block = self._new_tool_block(service, summary)
+                await self._append_widget(block)
+                self._delegations[run_id] = block
+                self._tool_runs[run_id] = _ToolRun(block, delegated=True)
+                self.activity_logger.info("agent=%s status=running step=delegation", service.lower())
             else:
-                summary = self._message_text(data.get("error", "Tool failed"))
-                self._record_activity(specialist, "FAILED", "Specialist failed", summary)
-                self._record_activity("coordinator", "FAILED", f"{label} specialist failed")
+                run = self._tool_runs.pop(run_id, None)
+                if run is not None:
+                    failed = event_type == "on_tool_error"
+                    if failed:
+                        _LOG.error(
+                            "Specialist %s failed: %r",
+                            service,
+                            data.get("error"),
+                        )
+                    run.block.finish(success=not failed)
+                self._delegations.pop(run_id, None)
             return
 
-        agent = metadata.get("subagent")
-        if agent not in {"calendar", "tasks"}:
-            if "google_calendar" in name:
-                agent = "calendar"
-            elif "google_tasks" in name:
-                agent = "tasks"
-            else:
-                agent = "coordinator"
-        label = self._tool_label(name)
         if event_type == "on_tool_start":
-            self._record_activity(agent, "RUNNING", f"Running {label}")
-        elif event_type == "on_tool_end":
-            summary = self._message_text(data.get("output", ""))
-            self._record_activity(agent, "RUNNING", f"Completed {label}", summary)
+            parent = next(
+                (
+                    self._tool_runs[parent_id].block
+                    for parent_id in reversed(parent_ids)
+                    if parent_id in self._tool_runs
+                    and self._tool_runs[parent_id].delegated
+                ),
+                None,
+            )
+            if parent is None:
+                parent = next(
+                    (
+                        block
+                        for block in reversed(self._tool_blocks)
+                        if block.status == "running" and block.service == service
+                    ),
+                    None,
+                )
+
+            if parent is not None:
+                step_index = parent.add_step(
+                    self._format_tool_activity(name, parent.service)
+                )
+                self._tool_runs[run_id] = _ToolRun(
+                    parent,
+                    nested=True,
+                    step_index=step_index,
+                )
+            else:
+                summary = self._format_tool_activity(name, service)
+                block = self._new_tool_block(service, summary)
+                await self._append_widget(block)
+                step_index = block.add_step(summary)
+                self._tool_runs[run_id] = _ToolRun(block, step_index=step_index)
+
+            if is_write_tool(name):
+                self._write_runs.add(run_id)
+            self._write_in_flight = bool(self._write_runs)
+            self._update_working_status()
+            return
+
+        run = self._tool_runs.pop(run_id, None)
+        if run is None:
+            return
+        failed = event_type == "on_tool_error"
+        if failed:
+            _LOG.error(
+                "Tool call failed: service=%s detail=%r",
+                run.block.service,
+                data.get("error"),
+            )
+        run.block.update_step(
+            run.step_index if run.step_index is not None else -1,
+            self._format_tool_result(name, run.block.service, failed=failed),
+        )
+        self._write_runs.discard(run_id)
+        self._write_in_flight = bool(self._write_runs)
+        self._update_working_status()
+        if not run.nested:
+            run.block.finish(success=not failed)
+
+    async def _stream_assistant_chunk(self, event: dict[str, Any]) -> None:
+        metadata = event.get("metadata") or {}
+        if metadata.get("subagent") in {"calendar", "tasks"}:
+            return
+        chunk = (event.get("data") or {}).get("chunk")
+        text = self._message_text(getattr(chunk, "content", ""))
+        if not text:
+            return
+        self._streaming_text += text
+        if self._streaming_message is None:
+            self._streaming_message = await self._add_message(
+                "Daymark", self._streaming_text, streaming=True
+            )
         else:
-            summary = self._message_text(data.get("error", "Tool failed"))
-            self._record_activity(agent, "FAILED", f"Failed {label}", summary)
+            await self._streaming_message.update_content(self._streaming_text)
 
     async def _invoke_graph(self, value: Any, config: dict[str, Any]) -> dict[str, Any]:
-        self._record_activity("coordinator", "RUNNING", "Planning request")
         if not hasattr(self.graph, "astream_events"):
-            result = await self.graph.ainvoke(value, config=config)
-            status = "APPROVAL" if result.get("__interrupt__") else "DONE"
-            step = "Waiting for approval" if status == "APPROVAL" else "Response ready"
-            self._record_activity("coordinator", status, step)
-            return result
+            return await self.graph.ainvoke(value, config=config)
 
         async for event in self.graph.astream_events(value, config=config, version="v2"):
-            self._record_graph_event(event)
+            await self._record_graph_event(event)
 
         snapshot = await self.graph.aget_state(config)
         result = dict(snapshot.values)
@@ -368,80 +725,97 @@ class ChatApp(App[None]):
         ]
         if interruptions:
             result["__interrupt__"] = interruptions
-        status = "APPROVAL" if interruptions else "DONE"
-        step = "Waiting for approval" if interruptions else "Response ready"
-        self._record_activity("coordinator", status, step)
         return result
 
-    def _render_new_ai_messages(self, result: dict[str, Any], start: int) -> None:
+    async def _render_new_ai_messages(self, result: dict[str, Any], start: int) -> None:
         messages = result.get("messages", [])[start:]
-        for message in messages:
-            if isinstance(message, AIMessage) and message.content:
-                self._render_message(message)
+        assistant_messages = [
+            self._message_text(message.content)
+            for message in messages
+            if isinstance(message, AIMessage) and message.content
+        ]
+        if self._streaming_message is not None and assistant_messages:
+            await self._streaming_message.update_content(assistant_messages[-1])
+            self._streaming_message = None
+            self._streaming_text = ""
+            assistant_messages = assistant_messages[:-1]
+        for content in assistant_messages:
+            await self._add_message("Daymark", content)
+
+    def _approval_summary(self, details: dict[str, Any]) -> str:
+        tool_name = str(details.get("tool_name", "")).lower()
+        service = self._service_for_tool(tool_name)
+        if service == "Calendar":
+            item = "calendar event"
+        elif service == "Tasks":
+            item = "task"
+        else:
+            item = "requested item"
+        if any(word in tool_name for word in ("delete", "remove")):
+            action = "delete"
+        elif any(word in tool_name for word in ("update", "edit", "move")):
+            action = "update"
+        elif any(word in tool_name for word in ("complete", "mark")):
+            action = "complete"
+        else:
+            action = "create"
+        return f"{service} wants to {action} a {item}."
 
     def _show_approval(self, details: dict[str, Any] | None) -> None:
-        panel = self.query_one("#approval-panel", Vertical)
+        panel = self.query_one("#approval-prompt", Vertical)
         panel.display = details is not None
         if details is None:
             return
-        tool_name = str(details.get("tool_name", "requested tool"))
-        arguments = json.dumps(details.get("arguments", {}), indent=2, ensure_ascii=False)
-        description = str(details.get("description", ""))
         self.query_one("#approval-details", Static).update(
-            Text(f"{tool_name}\n{description}\n\n{arguments}")
+            self._approval_summary(details)
         )
+        self.query_one("#message-input", PromptArea).focus()
 
-    async def on_input_submitted(self, event: Input.Submitted) -> None:
+    async def on_prompt_submitted(self, event: PromptSubmitted) -> None:
         await self._send_message(event.value)
 
-    async def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == "send":
-            await self._send_message(self.query_one("#message-input", Input).value)
-        elif event.button.id == "history":
-            self.action_toggle_history()
-        elif event.button.id == "new-chat":
-            await self._new_chat()
-        elif event.button.id == "approve":
-            await self._resolve_approval(approved=True)
-        elif event.button.id == "reject":
-            await self._resolve_approval(approved=False)
+    async def on_approval_choice(self, event: ApprovalChoice) -> None:
+        await self._resolve_approval(approved=event.approved)
 
-    async def on_list_view_selected(self, event: ListView.Selected) -> None:
-        if event.list_view.id != "history-list" or event.index is None:
-            return
-        if 0 <= event.index < len(self._history_ids):
-            self.thread_id = self._history_ids[event.index]
-            self.query_one("#sidebar", Vertical).display = False
-            await self._load_conversation()
-
-    def action_toggle_history(self) -> None:
-        sidebar = self.query_one("#sidebar", Vertical)
-        sidebar.display = not sidebar.display
-
-    async def action_new_chat(self) -> None:
-        await self._new_chat()
-
-    async def _new_chat(self) -> None:
-        self.thread_id = self.store.create()
-        await self._refresh_history()
-        await self._load_conversation()
-        for server, details in self.mcp_failures.items():
-            self._add_message("Error", f"{server} MCP unavailable: {details}")
-        self.query_one("#message-input", Input).focus()
+    async def on_shortcuts_requested(self, event: ShortcutsRequested) -> None:
+        await self._show_help()
 
     async def _send_message(self, text: str) -> None:
         text = text.strip()
-        if not text or self.graph is None or self._loading or self._busy or self._pending_approval:
+        if not text:
             return
-        self.query_one("#message-input", Input).value = ""
-        self._add_message("You", text)
-        self._clear_agent_activity()
+        if text.startswith("/"):
+            await self._handle_command(text)
+            return
+        if self.graph is None or self._loading or self._busy or self._pending_approval:
+            return
+
+        prompt = self.query_one("#message-input", PromptArea)
+        prompt.text = ""
+        await self._add_message("You", text)
         self.store.update_title_if_new(self.thread_id, text)
         self.store.touch(self.thread_id)
-        snapshot = await self.graph.aget_state(self._graph_config())
-        start = len(snapshot.values.get("messages", []))
-        self._set_busy(True)
+        self._request_revision += 1
+        revision = self._request_revision
+        self._request_started = time.monotonic()
+        self._streaming_message = None
+        self._streaming_text = ""
+        self._write_runs.clear()
+        self._write_in_flight = False
+        self._busy = True
+        self._update_working_status()
+        self._agent_worker = self.run_worker(
+            self._run_request(text, revision),
+            name="daymark-request",
+            group="agent",
+            exclusive=True,
+            exit_on_error=False,
+        )
+
+    async def _run_request(self, text: str, revision: int) -> None:
         try:
+            snapshot = await self.graph.aget_state(self._graph_config())
+            start = len(snapshot.values.get("messages", []))
             with self.monitor.trace(
                 session_id=self.thread_id,
                 name="chat-turn",
@@ -451,27 +825,179 @@ class ChatApp(App[None]):
                     {"messages": [HumanMessage(content=text)]},
                     self._graph_config(trace.callbacks),
                 )
-                self._render_new_ai_messages(result, start)
-                self._handle_result(result)
+                if revision != self._request_revision:
+                    return
+                await self._render_new_ai_messages(result, start)
+                await self._handle_result(result)
                 trace.update_output(self._trace_output(result, start))
-        except Exception as error:
-            self._record_activity("coordinator", "FAILED", "Request failed", str(error))
-            self._add_message("Error", str(error))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            _LOG.exception("Daymark request failed")
+            if revision == self._request_revision:
+                await self._add_message(
+                    "Error", "Daymark couldn't complete that request. Details are in logs."
+                )
         finally:
-            self._set_busy(False)
-            await self._refresh_history()
+            if revision == self._request_revision:
+                self._busy = False
+                self._write_in_flight = False
+                self._update_working_status()
+                await self._refresh_history()
+
+    async def _handle_command(self, command: str) -> None:
+        name, _, argument = command.partition(" ")
+        name = name.lower()
+        self.query_one("#message-input", PromptArea).text = ""
+        if name == "/help":
+            await self._show_help()
+        elif name == "/new":
+            if self._busy or self._pending_approval:
+                await self._add_message(
+                    "Error", "Finish the current request before starting a new conversation."
+                )
+            else:
+                await self._new_chat()
+        elif name == "/history":
+            if argument.strip():
+                await self._select_history(argument.strip())
+            else:
+                await self._show_history()
+        else:
+            await self._add_message(
+                "Error", "Unknown command. Type /help to see available commands."
+            )
+
+    async def _show_help(self) -> None:
+        await self._add_message(
+            "Daymark",
+            "**Shortcuts**\n\n"
+            "- Enter: send\n"
+            "- Shift+Enter: add a line\n"
+            "- Esc: interrupt the current request\n"
+            "- Ctrl+H or `/history`: browse conversations\n"
+            "- Ctrl+N or `/new`: start a new conversation\n"
+            "- Ctrl+O: expand or collapse activity details\n"
+            "- `/help` or `?`: show shortcuts",
+        )
+
+    async def _show_history(self) -> None:
+        conversations = self.store.list_conversations()
+        self._history_ids = [item.thread_id for item in conversations]
+        if not conversations:
+            await self._add_message("Daymark", "There are no saved conversations yet.")
+            return
+        lines = ["**Recent conversations**", ""]
+        for index, item in enumerate(conversations[:9], start=1):
+            title = self._clean_display_text(item.title).replace("\n", " ")
+            lines.append(f"{index}. {title}")
+        lines.extend(("", "Use `/history N` to open a conversation."))
+        await self._add_message("Daymark", "\n".join(lines))
+
+    async def _select_history(self, value: str) -> None:
+        if self._busy or self._pending_approval:
+            await self._add_message(
+                "Error", "Finish the current request before switching conversations."
+            )
+            return
+        try:
+            index = int(value) - 1
+        except ValueError:
+            await self._add_message("Error", "Use `/history` followed by a list number.")
+            return
+        if not 0 <= index < min(len(self._history_ids), 9):
+            await self._add_message("Error", "That conversation number isn't available.")
+            return
+        self.thread_id = self._history_ids[index]
+        await self._load_conversation()
+
+    def action_toggle_history(self) -> None:
+        self.run_worker(self._show_history(), group="history", exit_on_error=False)
+
+    async def action_new_chat(self) -> None:
+        await self._new_chat()
+
+    async def _new_chat(self) -> None:
+        if self._busy or self._pending_approval:
+            return
+        self.thread_id = self.store.create()
+        await self._refresh_history()
+        await self._load_conversation()
+        self.query_one("#message-input", PromptArea).focus()
+
+    def action_toggle_details(self) -> None:
+        self._activity_expanded = not self._activity_expanded
+        for block in self._tool_blocks:
+            block.set_expanded(self._activity_expanded)
+
+    def action_interrupt(self) -> None:
+        if not self._busy:
+            return
+        write_was_in_flight = self._write_in_flight
+        self._request_revision += 1
+        if self._agent_worker is not None and self._agent_worker.is_running:
+            self._agent_worker.cancel()
+        self._busy = False
+        self._write_in_flight = False
+        self._write_runs.clear()
+        if self._approval_in_progress:
+            if write_was_in_flight:
+                self._pending_approval = None
+                self._show_approval(None)
+            else:
+                self._show_approval(self._pending_approval)
+            self._approval_in_progress = False
+        self._update_working_status()
+        if write_was_in_flight:
+            self.run_worker(
+                self._add_message(
+                    "Error",
+                    "The write outcome is unknown. Check Calendar or Tasks before retrying.",
+                ),
+                group="interrupt-notice",
+                exit_on_error=False,
+            )
+        else:
+            self.run_worker(
+                self._add_message("Daymark", "Request interrupted."),
+                group="interrupt-notice",
+                exit_on_error=False,
+            )
 
     async def _resolve_approval(self, *, approved: bool) -> None:
         if not self._pending_approval or self._busy:
             return
         pending = self._pending_approval
-        self._set_busy(True)
+        self._busy = True
+        self._request_started = time.monotonic()
+        self._request_revision += 1
+        revision = self._request_revision
+        self._approval_in_progress = True
+        self._write_runs.clear()
+        self._write_in_flight = False
+        self._update_working_status()
         self._show_approval(None)
+        service = self._service_for_tool(str(pending.get("tool_name", "")))
         decision = "approved" if approved else "rejected"
-        self._add_message(
+        await self._add_message(
             "You",
-            f"{decision.title()} {pending.get('tool_name', 'the requested action')}.",
+            f"{'Approved' if approved else 'Declined'} the {service.lower()} action.",
         )
+        self._agent_worker = self.run_worker(
+            self._continue_approval(pending, approved, revision),
+            name="daymark-approval",
+            group="agent",
+            exclusive=True,
+            exit_on_error=False,
+        )
+
+    async def _continue_approval(
+        self,
+        pending: dict[str, Any],
+        approved: bool,
+        revision: int,
+    ) -> None:
+        decision = "approved" if approved else "rejected"
         try:
             snapshot = await self.graph.aget_state(self._graph_config())
             start = len(snapshot.values.get("messages", []))
@@ -495,23 +1021,39 @@ class ChatApp(App[None]):
                     Command(resume={"approved": approved}),
                     self._graph_config(trace.callbacks),
                 )
-                self._render_new_ai_messages(result, start)
-                self._handle_result(result)
+                if revision != self._request_revision:
+                    return
+                await self._render_new_ai_messages(result, start)
+                await self._handle_result(result)
                 trace.update_output(self._trace_output(result, start))
-        except Exception as error:
-            self._add_message("Error", str(error))
-            snapshot = await self.graph.aget_state(self._graph_config())
-            self._pending_approval = self._pending_from_snapshot(snapshot)
-            self._show_approval(self._pending_approval)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            _LOG.exception("Daymark approval response failed")
+            if revision == self._request_revision:
+                await self._add_message(
+                    "Error", "Daymark couldn't finish that response. Details are in logs."
+                )
+                try:
+                    snapshot = await self.graph.aget_state(self._graph_config())
+                    self._pending_approval = self._pending_from_snapshot(snapshot)
+                    self._show_approval(self._pending_approval)
+                except Exception:
+                    _LOG.exception("Unable to restore the pending approval")
         finally:
-            self._set_busy(False)
-            self.store.touch(self.thread_id)
-            await self._refresh_history()
+            if revision == self._request_revision:
+                self._busy = False
+                self._write_in_flight = False
+                self._approval_in_progress = False
+                self._update_working_status()
+                self.store.touch(self.thread_id)
+                await self._refresh_history()
 
-    def _handle_result(self, result: dict[str, Any]) -> None:
+    async def _handle_result(self, result: dict[str, Any]) -> None:
         interruptions = result.get("__interrupt__", ())
         if not interruptions:
             self._pending_approval = None
+            self._approval_in_progress = False
             self._show_approval(None)
             return
         interruption = interruptions[0]
@@ -521,7 +1063,10 @@ class ChatApp(App[None]):
             else getattr(interruption, "value", None)
         )
         if not isinstance(pending, dict) or pending.get("kind") != "tool_approval":
-            self._add_message("Error", "The agent paused for an unsupported interruption.")
+            await self._add_message(
+                "Error", "Daymark paused for an unsupported action. Details are in logs."
+            )
+            _LOG.error("Daymark returned an unsupported interruption")
             return
         self._pending_approval = pending
         self._show_approval(pending)
@@ -546,16 +1091,3 @@ class ChatApp(App[None]):
             if isinstance(message, AIMessage) and message.content
         ]
         return {"status": "completed", "assistant_messages": responses}
-
-    def _set_busy(self, busy: bool) -> None:
-        self._busy = busy
-        self._update_status()
-        unavailable = self.graph is None or self._loading
-        self.query_one("#send", Button).disabled = (
-            busy or unavailable or self._pending_approval is not None
-        )
-        self.query_one("#approve", Button).disabled = busy
-        self.query_one("#reject", Button).disabled = busy
-        self.query_one("#message-input", Input).disabled = (
-            busy or unavailable or self._pending_approval is not None
-        )

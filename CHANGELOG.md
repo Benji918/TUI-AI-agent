@@ -23,3 +23,21 @@ versioned release is implied.
     and a more readable terminal workspace.
 - TUI now opens before background database/agent initialization; Calendar and Tasks
     tool discovery runs concurrently.
+- Fake-agent Textual pilot coverage and 80x24/160x45 screenshots for startup, idle,
+  parallel activity, approval, error, and expanded output.
+
+### Changed
+
+- Replaced the tabbed workspace and button-based composer with a responsive,
+  single-column Daymark transcript, multiline prompt, slash commands, and compact,
+  collapsible specialist activity.
+- Kept explicit approval for every Calendar and Tasks write; cancellation reports
+  an unknown outcome when a write may already be in flight.
+
+### Fixed
+
+- Redirected each MCP server's stderr to its own file under `~/.daymark/logs/`
+  without touching protocol stdout or Textual's stderr.
+- Routed Python logs, warnings, Langfuse diagnostics, and activity to files, and
+  replaced raw startup and request errors in the TUI with safe, concise messages.
+- Ignored client-secret and token files so credentials are not tracked by Git.
