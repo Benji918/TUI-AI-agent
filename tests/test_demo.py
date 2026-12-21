@@ -15,6 +15,10 @@ def test_demo_uses_two_approvals_and_only_synthetic_actions() -> None:
     async def run() -> None:
         app, store = create_demo_app()
         try:
+            assert app.monitor.enabled is False
+            assert app.mcp_client is None
+            assert app.web_search_enabled is False
+            assert app.graph.messages == []
             async with app.run_test(size=(120, 40)) as pilot:
                 prompt = app.query_one("#message-input", PromptArea)
                 prompt.text = "Create a meeting Tuesday at 7 PM and clean the house"
