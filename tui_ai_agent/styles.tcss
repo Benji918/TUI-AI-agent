@@ -107,6 +107,7 @@ Screen {
     min-height: 1;
     padding: 0 1;
     background: transparent;
+    scrollbar-size-vertical: 0;
     scrollbar-color: $daymark-dim 20%;
     scrollbar-color-hover: $daymark-dim 45%;
     scrollbar-color-active: $daymark-dim 65%;
