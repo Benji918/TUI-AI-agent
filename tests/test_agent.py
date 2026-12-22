@@ -2,6 +2,7 @@ import asyncio
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 from langchain.agents import create_agent
@@ -15,6 +16,7 @@ from tui_ai_agent.agent import (
     SYSTEM_PROMPT,
     _approval_guard,
     _mcp_connections_with_file_logs,
+    _parallel_specialists_tool,
     _subagent_tool,
     is_write_tool,
     load_mcp_tools,
@@ -37,7 +39,7 @@ def test_read_tools_do_not_require_write_approval() -> None:
 
 def test_mixed_calendar_and_task_requests_require_parallel_specialists() -> None:
     assert "If it needs calendar work and task-list" in SYSTEM_PROMPT
-    assert "same assistant turn" in SYSTEM_PROMPT
+    assert "`calendar_and_tasks_agent`" in SYSTEM_PROMPT
     assert "parallel" in SYSTEM_PROMPT
     assert "short Calendar and Tasks headings" in SYSTEM_PROMPT
 
@@ -235,6 +237,148 @@ def test_coordinator_runs_calendar_and_tasks_specialists_concurrently() -> None:
 
         assert started == 2
         assert result["messages"][-1].content == "Calendar and tasks checked."
+
+    asyncio.run(run())
+
+
+def test_paired_specialist_tool_starts_both_agents_concurrently() -> None:
+    async def run() -> None:
+        both_started = asyncio.Event()
+        started: set[str] = set()
+
+        class ConcurrentAgent:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            async def ainvoke(self, value, config):
+                started.add(self.name)
+                if len(started) == 2:
+                    both_started.set()
+                await asyncio.wait_for(both_started.wait(), timeout=2)
+                return {"messages": [AIMessage(content=f"{self.name} checked.")] }
+
+        calendar = _subagent_tool(
+            "calendar_agent", "Calendar specialist", ConcurrentAgent("calendar")
+        )
+        tasks = _subagent_tool(
+            "tasks_agent", "Tasks specialist", ConcurrentAgent("tasks")
+        )
+        paired = _parallel_specialists_tool(calendar, tasks)
+
+        result = await paired.ainvoke(
+            {
+                "calendar_query": "Check my calendar.",
+                "tasks_query": "Check my tasks.",
+            },
+            config={"metadata": {}},
+        )
+
+        assert started == {"calendar", "tasks"}
+        assert result == "Calendar: calendar checked.\nTasks: tasks checked."
+
+    asyncio.run(run())
+
+
+def test_paired_specialist_tool_runs_only_requested_domain() -> None:
+    async def run() -> None:
+        called: list[str] = []
+
+        class SingleAgent:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            async def ainvoke(self, value, config):
+                called.append(self.name)
+                return {"messages": [AIMessage(content=f"{self.name} checked.")]}
+
+        paired = _parallel_specialists_tool(
+            _subagent_tool("calendar_agent", "Calendar specialist", SingleAgent("calendar")),
+            _subagent_tool("tasks_agent", "Tasks specialist", SingleAgent("tasks")),
+        )
+
+        result = await paired.ainvoke(
+            {"tasks_query": "Check my tasks."},
+            config={"metadata": {}},
+        )
+
+        assert called == ["tasks"]
+        assert result == "Tasks: tasks checked."
+
+    asyncio.run(run())
+
+
+def test_build_agent_exposes_one_parallel_tool_when_both_specialists_exist(
+    monkeypatch,
+) -> None:
+    async def run() -> None:
+        import tui_ai_agent.agent as agent_module
+        from tui_ai_agent.config import Settings
+
+        @tool("google_calendar_list_events")
+        def calendar_read(query: str) -> str:
+            """Read calendar events."""
+            return "Calendar result."
+
+        @tool("google_tasks_list_tasks")
+        def tasks_read(query: str) -> str:
+            """Read tasks."""
+            return "Tasks result."
+
+        client = object()
+        created_tool_sets = []
+        monkeypatch.setattr(
+            agent_module, "ChatOpenAI", lambda **kwargs: object()
+        )
+        monkeypatch.setattr(
+            agent_module,
+            "MultiServerMCPClient",
+            lambda *args, **kwargs: client,
+        )
+        monkeypatch.setattr(
+            agent_module,
+            "_mcp_connections_with_file_logs",
+            lambda connections: connections,
+        )
+
+        async def load_tools(fake_client, server_names):
+            return {
+                "google_calendar": [calendar_read],
+                "google_tasks": [tasks_read],
+            }, {}
+
+        monkeypatch.setattr(agent_module, "_load_mcp_tools_by_server", load_tools)
+
+        def create_fake_agent(model, tools, **kwargs):
+            created_tool_sets.append(list(tools))
+            return object()
+
+        monkeypatch.setattr(agent_module, "create_agent", create_fake_agent)
+        settings = Settings(
+            database_url=None,
+            conversation_db_path=Path(":memory:"),
+            mcp_servers={
+                "google_calendar": {"transport": "stdio"},
+                "google_tasks": {"transport": "stdio"},
+            },
+            model_name="test",
+            model_api_key="test-key",
+            model_base_url=None,
+            langfuse_enabled=False,
+        )
+
+        _, returned_client, tool_count, failures, _ = await agent_module.build_agent(
+            settings,
+            checkpointer=object(),
+        )
+
+        coordinator_tools = created_tool_sets[-1]
+        tool_names = {candidate.name for candidate in coordinator_tools}
+        assert returned_client is client
+        assert tool_count == 2
+        assert failures == {}
+        assert "calendar_and_tasks_agent" in tool_names
+        assert "calendar_agent" not in tool_names
+        assert "tasks_agent" not in tool_names
 
     asyncio.run(run())
 

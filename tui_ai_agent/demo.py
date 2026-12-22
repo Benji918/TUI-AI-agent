@@ -33,17 +33,18 @@ class DemoGraph:
 
     def __init__(self) -> None:
         self.messages: list[Any] = []
-        self.pending_approval: dict[str, Any] | None = None
+        self.pending_approvals: dict[str, dict[str, Any]] = {}
         self.approved_actions: list[str] = []
 
     async def aget_state(self, config: dict[str, Any]) -> SimpleNamespace:
-        tasks = ()
-        if self.pending_approval is not None:
-            tasks = (
-                SimpleNamespace(
-                    interrupts=(SimpleNamespace(value=self.pending_approval),)
-                ),
+        tasks = tuple(
+            SimpleNamespace(
+                interrupts=(
+                    SimpleNamespace(value=approval, id=interrupt_id),
+                )
             )
+            for interrupt_id, approval in self.pending_approvals.items()
+        )
         return SimpleNamespace(values={"messages": list(self.messages)}, tasks=tasks)
 
     async def astream_events(
@@ -107,55 +108,90 @@ class DemoGraph:
             metadata={"subagent": "tasks"},
             data={"output": {"tasks": ["Review project notes"]}},
         )
-        yield self._event("on_tool_end", "calendar_agent", "demo-calendar")
-        yield self._event("on_tool_end", "tasks_agent", "demo-tasks")
-
         self.messages.append(
             AIMessage(
                 content="I found a Tuesday evening opening. I’ll ask before each change."
             )
         )
-        self.pending_approval = _CALENDAR_APPROVAL
+        self.pending_approvals = {
+            "demo-calendar-approval": _CALENDAR_APPROVAL,
+            "demo-tasks-approval": _TASK_APPROVAL,
+        }
 
     async def _resume(self, command: Command):
-        approval = self.pending_approval
-        if approval is None:
+        approvals = list(self.pending_approvals.items())
+        if not approvals:
             raise RuntimeError("The demo has no pending approval to resume.")
 
-        approved = command.resume.get("approved") is True
-        if not approved:
-            self.pending_approval = None
-            response = "I stopped here. No further changes were made."
-            self.messages.append(AIMessage(content=response))
-            yield self._stream(response)
-            return
+        resume_values = command.resume
+        decisions: dict[str, bool] = {}
+        for interrupt_id, approval in approvals:
+            response = (
+                resume_values.get(interrupt_id, {})
+                if len(approvals) > 1
+                else resume_values
+            )
+            decisions[interrupt_id] = (
+                isinstance(response, dict) and response.get("approved") is True
+            )
+        self.pending_approvals = {}
 
-        tool_name = str(approval["tool_name"])
-        self.approved_actions.append(tool_name)
-        run_id = f"demo-write-{len(self.approved_actions)}"
-        yield self._event(
-            "on_tool_start",
-            tool_name,
-            run_id,
-            data={"input": approval["arguments"]},
-        )
-        await asyncio.sleep(0.45)
-        yield self._event(
-            "on_tool_end",
-            tool_name,
-            run_id,
-            data={"output": {"created": True}},
-        )
+        approved = [
+            (interrupt_id, approval, str(approval["tool_name"]))
+            for interrupt_id, approval in approvals
+            if decisions[interrupt_id]
+        ]
+        for index, (interrupt_id, approval, tool_name) in enumerate(approved, start=1):
+            self.approved_actions.append(tool_name)
+            parent_id = (
+                "demo-calendar"
+                if tool_name == _CALENDAR_APPROVAL["tool_name"]
+                else "demo-tasks"
+            )
+            yield self._event(
+                "on_tool_start",
+                tool_name,
+                f"demo-write-{index}",
+                parent_ids=[parent_id],
+                metadata={
+                    "subagent": (
+                        "calendar" if parent_id == "demo-calendar" else "tasks"
+                    )
+                },
+                data={"input": approval["arguments"]},
+            )
+        if approved:
+            await asyncio.gather(*(asyncio.sleep(0.45) for _ in approved))
+        for index, (interrupt_id, approval, tool_name) in enumerate(approved, start=1):
+            parent_id = (
+                "demo-calendar"
+                if tool_name == _CALENDAR_APPROVAL["tool_name"]
+                else "demo-tasks"
+            )
+            yield self._event(
+                "on_tool_end",
+                tool_name,
+                f"demo-write-{index}",
+                parent_ids=[parent_id],
+                metadata={
+                    "subagent": (
+                        "calendar" if parent_id == "demo-calendar" else "tasks"
+                    )
+                },
+                data={"output": {"created": True}},
+            )
+        yield self._event("on_tool_end", "calendar_agent", "demo-calendar")
+        yield self._event("on_tool_end", "tasks_agent", "demo-tasks")
 
-        if tool_name == _CALENDAR_APPROVAL["tool_name"]:
-            self.pending_approval = _TASK_APPROVAL
-            return
-
-        self.pending_approval = None
-        response = (
-            "Both are in. I added the planning meeting for Tuesday at 7 PM "
-            "and “Clean the house” to your tasks."
-        )
+        if len(approved) == len(approvals):
+            response = (
+                "Both are in. I added the planning meeting for Tuesday at 7 PM "
+                "and “Clean the house” to your tasks."
+            )
+        elif approved:
+            response = "I made the approved change and left the other one untouched."
+        else:
+            response = "I stopped here. No changes were made."
         self.messages.append(AIMessage(content=response))
         yield self._stream(response)
 

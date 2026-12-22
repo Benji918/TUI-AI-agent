@@ -11,6 +11,11 @@ def _transcript_text(app) -> str:
     )
 
 
+def _plain(widget) -> str:
+    rendered = widget.render()
+    return getattr(rendered, "plain", str(rendered))
+
+
 def test_demo_uses_two_approvals_and_only_synthetic_actions() -> None:
     async def run() -> None:
         app, store = create_demo_app()
@@ -26,11 +31,17 @@ def test_demo_uses_two_approvals_and_only_synthetic_actions() -> None:
                 assert app._agent_worker is not None
                 await app._agent_worker.wait()
                 assert app._pending_approval["tool_name"] == "google_calendar_create_event"
+                assert _plain(app.query_one("#hint")) == (
+                    "? for shortcuts · 2 agents active"
+                )
 
                 await pilot.press("1")
-                assert app._agent_worker is not None
-                await app._agent_worker.wait()
+                assert app._agent_worker is None or not app._agent_worker.is_running
                 assert app._pending_approval["tool_name"] == "google_tasks_create_task"
+                assert app.graph.approved_actions == []
+                assert _plain(app.query_one("#hint")) == (
+                    "? for shortcuts · 2 agents active"
+                )
 
                 await pilot.press("1")
                 assert app._agent_worker is not None

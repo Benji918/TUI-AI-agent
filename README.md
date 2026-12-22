@@ -47,6 +47,7 @@ Run `uv run main.py --demo` to explore an offline demo with synthetic data.
 ## ✨ Features
 
 - Chat naturally and ask the assistant to look up relevant calendar events or tasks.
+- Run mixed Calendar and Tasks requests through parallel specialists when both are connected.
 - Browse prior conversations, start new ones, and resume after restarting the app.
 - Persist LangGraph messages, checkpoints, and approval interrupts in PostgreSQL.
 - Require approval for Google Calendar and Google Tasks actions before execution.
@@ -205,6 +206,7 @@ personal calendar or task data. Set `LANGFUSE_ENABLED=false` to disable it.
 - **`/history`** (or **Ctrl+H**) lists saved conversations; use `/history N` to open one.
 - The single-column transcript shows Markdown replies and compact, collapsible
   specialist/tool activity. Press **Ctrl+O** to expand or collapse activity details.
+- The shortcut hint shows how many specialist agents are currently active.
 - The TUI opens before database and MCP initialization; chat input becomes available
   when the agent is ready.
 - Every Calendar or Tasks write still requires explicit approval; **1** approves

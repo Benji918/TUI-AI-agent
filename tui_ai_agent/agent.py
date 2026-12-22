@@ -27,9 +27,10 @@ SYSTEM_PROMPT = """\
 You are a thoughtful personal assistant in a terminal chat.
 Use web search for current or changing public information, without asking for approval.
 Classify every request by the work it requires. If it needs calendar work and task-list
-work, call both specialists in the same assistant turn so LangGraph can run them in
-parallel, then combine their results. Do not handle a mixed request with only one
-specialist or call the two specialists sequentially.
+work and both specialists are available, call `calendar_and_tasks_agent` once with
+both `calendar_query` and `tasks_query`. It runs both specialists in parallel. For a
+single-domain request, provide only that domain's query. Do not split mixed requests
+across separate calls.
 When the user mentions plans, deadlines, meetings, or follow-ups, suggest a calendar
 event or task when useful, and ask concise follow-up questions if required details
 are missing. Use read-only tools to answer questions about existing events or tasks.
@@ -205,6 +206,49 @@ def _subagent_tool(name: str, description: str, agent: Any) -> BaseTool:
     return invoke_subagent
 
 
+def _parallel_specialists_tool(
+    calendar_agent: BaseTool,
+    tasks_agent: BaseTool,
+) -> BaseTool:
+    @tool(
+        "calendar_and_tasks_agent",
+        description=(
+            "Use for Calendar and/or Tasks work. For mixed requests, provide both "
+            "calendar_query and tasks_query in one call; those specialists run in parallel. "
+            "For single-domain work, provide only that domain's query."
+        ),
+    )
+    async def invoke_parallel_specialists(
+        config: RunnableConfig,
+        calendar_query: str | None = None,
+        tasks_query: str | None = None,
+    ) -> str:
+        selected = [
+            (name, agent, query)
+            for name, agent, query in (
+                ("Calendar", calendar_agent, calendar_query),
+                ("Tasks", tasks_agent, tasks_query),
+            )
+            if query and query.strip()
+        ]
+        if not selected:
+            raise ValueError("Provide a Calendar query, a Tasks query, or both.")
+
+        calls = [
+            agent.ainvoke({"query": query}, config=config)
+            for _, agent, query in selected
+        ]
+        if len(calls) == 2:
+            results = await asyncio.gather(*calls)
+        else:
+            results = [await calls[0]]
+        return "\n".join(
+            f"{name}: {result}" for (name, _, _), result in zip(selected, results, strict=True)
+        )
+
+    return invoke_parallel_specialists
+
+
 async def build_agent(
     settings: Settings,
     checkpointer: BaseCheckpointSaver,
@@ -236,18 +280,27 @@ async def build_agent(
         for server_name, server_tools in tools_by_server.items()
     }
     tools: list[BaseTool] = []
+    specialist_tools: dict[str, BaseTool] = {}
     for server_name, (agent_name, prompt, description) in _SPECIALISTS.items():
         server_tools = guarded_by_server.pop(server_name, [])
         if not server_tools:
             continue
         specialist = create_agent(model, server_tools, system_prompt=prompt, name=agent_name)
+        specialist_tool = _subagent_tool(
+            agent_name,
+            description,
+            specialist,
+        )
+        specialist_tools[agent_name] = specialist_tool
+    if {"calendar_agent", "tasks_agent"} <= specialist_tools.keys():
         tools.append(
-            _subagent_tool(
-                agent_name,
-                description,
-                specialist,
+            _parallel_specialists_tool(
+                specialist_tools["calendar_agent"],
+                specialist_tools["tasks_agent"],
             )
         )
+    else:
+        tools.extend(specialist_tools.values())
     tools.extend(tool for server_tools in guarded_by_server.values() for tool in server_tools)
     if settings.tavily_api_key:
         from langchain_tavily import TavilySearch

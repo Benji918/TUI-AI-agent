@@ -56,6 +56,37 @@ class PendingApprovalGraph:
         return {"messages": [AIMessage(content="The request was handled.")]}
 
 
+class MultiPendingApprovalGraph(EmptyGraph):
+    def __init__(self) -> None:
+        self.resume_value = None
+
+    async def ainvoke(self, value, config):
+        if isinstance(value, Command):
+            self.resume_value = value.resume
+            return {"messages": [AIMessage(content="Both decisions were recorded.")]}
+        return {
+            "messages": list(value["messages"]),
+            "__interrupt__": [
+                {
+                    "id": "calendar-approval",
+                    "value": {
+                        "kind": "tool_approval",
+                        "tool_name": "google_calendar_create_event",
+                        "arguments": {"title": "Design review"},
+                    },
+                },
+                {
+                    "id": "tasks-approval",
+                    "value": {
+                        "kind": "tool_approval",
+                        "tool_name": "google_tasks_create_task",
+                        "arguments": {"title": "Prepare notes"},
+                    },
+                },
+            ],
+        }
+
+
 class TwoSpecialistGraph:
     def __init__(self) -> None:
         self.release = asyncio.Event()
@@ -293,6 +324,7 @@ def test_parallel_specialists_nest_steps_and_ctrl_o_expands_results(
             await asyncio.wait_for(graph.started.wait(), timeout=2)
             await pilot.pause()
 
+            assert _plain(app.query_one("#hint")) == "? for shortcuts · 2 agents active"
             blocks = list(app.query(ToolBlock))
             assert len(blocks) == 2
             assert {block.service for block in blocks} == {"Calendar", "Tasks"}
@@ -306,6 +338,7 @@ def test_parallel_specialists_nest_steps_and_ctrl_o_expands_results(
             assert app._agent_worker is not None
             await app._agent_worker.wait()
             assert all(block.status == "success" for block in blocks)
+            assert _plain(app.query_one("#hint")) == "? for shortcuts"
             assert all("Done (4 tool uses" in _plain(block.query_one("#result")) for block in blocks)
             assert all(
                 "/private/token.json" not in _plain(block.query_one("#result"))
@@ -317,6 +350,41 @@ def test_parallel_specialists_nest_steps_and_ctrl_o_expands_results(
                 "Calendar result received." in _plain(block.query_one("#result"))
                 or "Task result received." in _plain(block.query_one("#result"))
                 for block in blocks
+            )
+        store.close()
+
+    asyncio.run(run())
+
+
+def test_concurrent_write_approvals_are_collected_before_resume(tmp_path: Path) -> None:
+    async def run() -> None:
+        graph = MultiPendingApprovalGraph()
+        app, store = _app(tmp_path, graph)
+        async with app.run_test(size=(80, 24)) as pilot:
+            prompt = app.query_one("#message-input", PromptArea)
+            prompt.text = "Create a meeting and a task"
+            await pilot.press("enter")
+            assert app._agent_worker is not None
+            await app._agent_worker.wait()
+            assert app._pending_approval["tool_name"] == "google_calendar_create_event"
+            assert _plain(app.query_one("#approval-title")) == "Approval needed (1/2)"
+
+            await pilot.press("1")
+            assert app._agent_worker is None or not app._agent_worker.is_running
+            assert app._pending_approval["tool_name"] == "google_tasks_create_task"
+            assert _plain(app.query_one("#approval-title")) == "Approval needed (2/2)"
+            assert graph.resume_value is None
+
+            await pilot.press("2")
+            assert app._agent_worker is not None
+            await app._agent_worker.wait()
+            assert graph.resume_value == {
+                "calendar-approval": {"approved": True},
+                "tasks-approval": {"approved": False},
+            }
+            assert any(
+                "Both decisions were recorded." in item.content
+                for item in app.query(TranscriptMessage)
             )
         store.close()
 

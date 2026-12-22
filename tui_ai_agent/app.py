@@ -244,6 +244,9 @@ class ChatApp(App[None]):
         self.thread_id = store.ensure_conversation()
         self._history_ids: list[str] = []
         self._pending_approval: dict[str, Any] | None = None
+        self._pending_approvals: list[tuple[str | None, dict[str, Any]]] = []
+        self._approval_responses: list[bool | None] = []
+        self._approval_index = 0
         self._busy = False
         self._request_started = 0.0
         self._request_revision = 0
@@ -305,6 +308,7 @@ class ChatApp(App[None]):
     async def on_mount(self) -> None:
         self.query_one("#approval-prompt", Vertical).display = False
         self._update_service_status()
+        self._update_activity_hint()
         self._update_working_status()
         self._status_timer = self.set_interval(0.5, self._update_working_status)
         await self._refresh_history()
@@ -398,6 +402,14 @@ class ChatApp(App[None]):
             web.update("○")
             web.add_class("inactive")
 
+    def _update_activity_hint(self) -> None:
+        active = len(self._delegations)
+        activity = ""
+        if active:
+            unit = "agent" if active == 1 else "agents"
+            activity = f" · {active} {unit} active"
+        self.query_one("#hint", Static).update(f"? for shortcuts{activity}")
+
     def _update_working_status(self) -> None:
         status = self.query_one("#working-status", Static)
         if not self._busy:
@@ -417,8 +429,8 @@ class ChatApp(App[None]):
         self._tool_blocks.clear()
         self._tool_runs.clear()
         self._delegations.clear()
-        self._pending_approval = None
-        self._show_approval(None)
+        self._update_activity_hint()
+        self._set_pending_approvals([])
         if self.graph is None:
             await self._add_message(
                 "Daymark", "Hi! I can help organize plans, events, and tasks."
@@ -442,10 +454,7 @@ class ChatApp(App[None]):
             await self._add_message(
                 "Daymark", "Hi! I can help organize plans, events, and tasks."
             )
-        pending = self._pending_from_snapshot(snapshot)
-        if pending is not None:
-            self._pending_approval = pending
-            self._show_approval(pending)
+        self._set_pending_approvals(self._pending_approvals_from_snapshot(snapshot))
 
     def _graph_config(self, callbacks: list[Any] | None = None) -> dict[str, Any]:
         config: dict[str, Any] = {
@@ -457,13 +466,68 @@ class ChatApp(App[None]):
         return config
 
     @staticmethod
-    def _pending_from_snapshot(snapshot: Any) -> dict[str, Any] | None:
+    def _pending_approvals_from_snapshot(
+        snapshot: Any,
+    ) -> list[tuple[str | None, dict[str, Any]]]:
+        approvals = []
         for task in snapshot.tasks:
             for pending in getattr(task, "interrupts", ()):
                 details = getattr(pending, "value", None)
                 if isinstance(details, dict) and details.get("kind") == "tool_approval":
-                    return details
-        return None
+                    interrupt_id = getattr(pending, "id", None)
+                    approvals.append(
+                        (str(interrupt_id) if interrupt_id is not None else None, details)
+                    )
+        return approvals
+
+    @staticmethod
+    def _approval_requests_from_interrupts(
+        interruptions: Any,
+    ) -> list[tuple[str | None, dict[str, Any]]] | None:
+        approvals = []
+        for interruption in interruptions:
+            if isinstance(interruption, dict):
+                details = interruption.get("value")
+                interrupt_id = interruption.get("id")
+            else:
+                details = getattr(interruption, "value", None)
+                interrupt_id = getattr(interruption, "id", None)
+            if not isinstance(details, dict) or details.get("kind") != "tool_approval":
+                return None
+            approvals.append(
+                (str(interrupt_id) if interrupt_id is not None else None, details)
+            )
+        return approvals
+
+    def _set_pending_approvals(
+        self,
+        approvals: list[tuple[str | None, dict[str, Any]]],
+    ) -> None:
+        self._pending_approvals = approvals
+        self._approval_responses = [None] * len(approvals)
+        self._approval_index = 0
+        self._pending_approval = approvals[0][1] if approvals else None
+        self._show_approval(self._pending_approval)
+
+    @staticmethod
+    def _approval_resume_value(
+        approvals: list[tuple[str | None, dict[str, Any]]],
+        responses: list[bool | None],
+    ) -> dict[str, Any]:
+        if len(approvals) != len(responses) or any(
+            response is None for response in responses
+        ):
+            raise ValueError("Every pending approval needs a decision.")
+        values = [{"approved": response} for response in responses]
+        if len(values) == 1:
+            return values[0]
+        if any(interrupt_id is None for interrupt_id, _ in approvals):
+            raise ValueError("Concurrent approvals require interrupt identifiers.")
+        return {
+            interrupt_id: value
+            for (interrupt_id, _), value in zip(approvals, values, strict=True)
+            if interrupt_id is not None
+        }
 
     async def _append_widget(self, widget: Any) -> None:
         transcript = self.query_one("#transcript", VerticalScroll)
@@ -619,6 +683,8 @@ class ChatApp(App[None]):
             return
 
         name = str(event.get("name", "tool"))
+        if name == "calendar_and_tasks_agent":
+            return
         run_id = str(event.get("run_id", ""))
         parent_ids = [str(parent) for parent in event.get("parent_ids", ())]
         metadata = event.get("metadata") or {}
@@ -642,6 +708,7 @@ class ChatApp(App[None]):
                 await self._append_widget(block)
                 self._delegations[run_id] = block
                 self._tool_runs[run_id] = _ToolRun(block, delegated=True)
+                self._update_activity_hint()
                 self.activity_logger.info(
                     "agent=%s status=running step=delegation", service.lower()
                 )
@@ -657,6 +724,7 @@ class ChatApp(App[None]):
                         )
                     run.block.finish(success=not failed)
                 self._delegations.pop(run_id, None)
+                self._update_activity_hint()
             return
 
         if event_type == "on_tool_start":
@@ -765,7 +833,7 @@ class ChatApp(App[None]):
         snapshot = await self.graph.aget_state(config)
         result = dict(snapshot.values)
         interruptions = [
-            {"value": pending.value}
+            {"id": getattr(pending, "id", None), "value": pending.value}
             for task in snapshot.tasks
             for pending in getattr(task, "interrupts", ())
         ]
@@ -827,7 +895,13 @@ class ChatApp(App[None]):
         panel = self.query_one("#approval-prompt", Vertical)
         panel.display = details is not None
         if details is None:
+            self.query_one("#approval-title", Static).update("Approval needed")
             return
+        total = len(self._pending_approvals)
+        title = "Approval needed"
+        if total > 1:
+            title = f"Approval needed ({self._approval_index + 1}/{total})"
+        self.query_one("#approval-title", Static).update(title)
         self.query_one("#approval-details", Static).update(
             self._approval_summary(details)
         )
@@ -1007,9 +1081,13 @@ class ChatApp(App[None]):
         self._write_runs.clear()
         if self._approval_in_progress:
             if write_was_in_flight:
-                self._pending_approval = None
-                self._show_approval(None)
+                self._set_pending_approvals([])
             else:
+                self._approval_responses = [None] * len(self._pending_approvals)
+                self._approval_index = 0
+                self._pending_approval = (
+                    self._pending_approvals[0][1] if self._pending_approvals else None
+                )
                 self._show_approval(self._pending_approval)
             self._approval_in_progress = False
         self._update_working_status()
@@ -1033,6 +1111,33 @@ class ChatApp(App[None]):
         if not self._pending_approval or self._busy:
             return
         pending = self._pending_approval
+        if not self._pending_approvals:
+            self._pending_approvals = [(None, pending)]
+            self._approval_responses = [None]
+            self._approval_index = 0
+        self._approval_responses[self._approval_index] = approved
+        service = self._service_for_tool(str(pending.get("tool_name", "")))
+        decision = "approved" if approved else "rejected"
+        await self._add_message(
+            "You",
+            f"{'Approved' if approved else 'Declined'} the {service.lower()} action.",
+        )
+        if self._approval_index + 1 < len(self._pending_approvals):
+            self._approval_index += 1
+            self._pending_approval = self._pending_approvals[self._approval_index][1]
+            self._show_approval(self._pending_approval)
+            return
+        approvals = self._pending_approvals
+        responses = self._approval_responses
+        try:
+            resume_value = self._approval_resume_value(approvals, responses)
+        except ValueError:
+            _LOG.exception("Unable to resume Daymark approvals")
+            await self._add_message(
+                "Error", "Daymark couldn't resume those approvals. Details are in logs."
+            )
+            return
+
         self._busy = True
         self._request_started = time.monotonic()
         self._request_revision += 1
@@ -1042,16 +1147,10 @@ class ChatApp(App[None]):
         self._write_in_flight = False
         self._update_working_status()
         self._show_approval(None)
-        service = self._service_for_tool(str(pending.get("tool_name", "")))
-        decision = "approved" if approved else "rejected"
-        await self._add_message(
-            "You",
-            f"{'Approved' if approved else 'Declined'} the {service.lower()} action.",
-        )
         if revision != self._request_revision:
             return
         self._agent_worker = self.run_worker(
-            self._continue_approval(pending, approved, revision),
+            self._continue_approval(approvals, responses, resume_value, revision),
             name="daymark-approval",
             group="agent",
             exclusive=True,
@@ -1060,11 +1159,11 @@ class ChatApp(App[None]):
 
     async def _continue_approval(
         self,
-        pending: dict[str, Any],
-        approved: bool,
+        approvals: list[tuple[str | None, dict[str, Any]]],
+        responses: list[bool | None],
+        resume_value: dict[str, Any],
         revision: int,
     ) -> None:
-        decision = "approved" if approved else "rejected"
         if revision != self._request_revision:
             return
         try:
@@ -1075,21 +1174,20 @@ class ChatApp(App[None]):
             with self.monitor.trace(
                 session_id=self.thread_id,
                 name="human-approval",
-                input_data={
-                    "tool_name": pending.get("tool_name"),
-                    "decision": decision,
-                },
+                input_data=self._approval_trace_input(approvals, responses),
             ) as trace:
-                self.monitor.event(
-                    name=f"human-approval-{decision}",
-                    input_data={"tool_name": pending.get("tool_name")},
-                    metadata={
-                        "decision": decision,
-                        "argument_keys": sorted(pending.get("arguments", {}).keys()),
-                    },
-                )
+                for (_, pending), response in zip(approvals, responses, strict=True):
+                    decision = "approved" if response else "rejected"
+                    self.monitor.event(
+                        name=f"human-approval-{decision}",
+                        input_data={"tool_name": pending.get("tool_name")},
+                        metadata={
+                            "decision": decision,
+                            "argument_keys": sorted(pending.get("arguments", {}).keys()),
+                        },
+                    )
                 result = await self._invoke_graph(
-                    Command(resume={"approved": approved}),
+                    Command(resume=resume_value),
                     self._graph_config(trace.callbacks),
                 )
                 if revision != self._request_revision:
@@ -1107,8 +1205,9 @@ class ChatApp(App[None]):
                 )
                 try:
                     snapshot = await self.graph.aget_state(self._graph_config())
-                    self._pending_approval = self._pending_from_snapshot(snapshot)
-                    self._show_approval(self._pending_approval)
+                    self._set_pending_approvals(
+                        self._pending_approvals_from_snapshot(snapshot)
+                    )
                 except Exception:
                     _LOG.exception("Unable to restore the pending approval")
         finally:
@@ -1123,31 +1222,39 @@ class ChatApp(App[None]):
     async def _handle_result(self, result: dict[str, Any]) -> None:
         interruptions = result.get("__interrupt__", ())
         if not interruptions:
-            self._pending_approval = None
+            self._set_pending_approvals([])
             self._approval_in_progress = False
-            self._show_approval(None)
             return
-        interruption = interruptions[0]
-        pending = (
-            interruption.get("value")
-            if isinstance(interruption, dict)
-            else getattr(interruption, "value", None)
-        )
-        if not isinstance(pending, dict) or pending.get("kind") != "tool_approval":
+        approvals = self._approval_requests_from_interrupts(interruptions)
+        if not approvals:
             await self._add_message(
                 "Error", "Daymark paused for an unsupported action. Details are in logs."
             )
             _LOG.error("Daymark returned an unsupported interruption")
             return
-        self._pending_approval = pending
-        self._show_approval(pending)
-        self.monitor.event(
-            name="human-approval-requested",
-            input_data={"tool_name": pending.get("tool_name")},
-            metadata={
-                "argument_keys": sorted(pending.get("arguments", {}).keys()),
-            },
-        )
+        self._set_pending_approvals(approvals)
+        for _, pending in approvals:
+            self.monitor.event(
+                name="human-approval-requested",
+                input_data={"tool_name": pending.get("tool_name")},
+                metadata={
+                    "argument_keys": sorted(pending.get("arguments", {}).keys()),
+                },
+            )
+
+    @staticmethod
+    def _approval_trace_input(
+        approvals: list[tuple[str | None, dict[str, Any]]],
+        responses: list[bool | None],
+    ) -> dict[str, Any]:
+        records = [
+            {
+                "tool_name": pending.get("tool_name"),
+                "decision": "approved" if response else "rejected",
+            }
+            for (_, pending), response in zip(approvals, responses, strict=True)
+        ]
+        return records[0] if len(records) == 1 else {"approvals": records}
 
     def _trace_output(self, result: dict[str, Any], start: int) -> dict[str, Any]:
         if self._pending_approval:
